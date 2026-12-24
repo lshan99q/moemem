@@ -1,0 +1,227 @@
+--- server.py.bak-moemem	2026-12-24 11:39:45.826602284 +0800
++++ server.py	2026-12-24 11:39:45.844119449 +0800
+@@ -822,6 +822,10 @@
+         env.pop("STRATA_BATCH_TELEMETRY", None)
+ 
+ 
++class MemoryNotEnabled(RuntimeError):
++    """The running engine was not started with the MoEMem memory expert."""
++
++
+ class StrataEngine:
+     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
+     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
+@@ -1495,6 +1499,89 @@
+             if time.time() > deadline:
+                 raise EngineDied("the engine did not answer the VRAM command")
+ 
++    def _memory_command(self, cmd: str, timeout: float = 60.0) -> str:
++        """One MoEMem line-protocol command (MEMINFO / MEMLOAD / MEMCAPTURE / MEMFLUSH).  Returns the engine's
++        MEM* response line; raises MemoryNotEnabled when the engine does not know the command, ModelBusy for a
++        refusal while a request runs, ValueError for the other refusals, EngineDied when it ends."""
++        if not self.alive():
++            raise EngineDied("the engine is not running")
++        self.proc.stdin.write(cmd + "\n")
++        self.proc.stdin.flush()
++        deadline = time.time() + timeout
++        while True:
++            try:
++                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
++            except queue.Empty:
++                raise EngineDied("the engine did not answer the memory command") from None
++            if line is None:
++                raise EngineDied("the engine ended")
++            line = line.strip()
++            if line.startswith("ERR"):
++                raise MemoryNotEnabled("memory expert not enabled")
++            if line.startswith("MERR"):
++                msg = line[4:].strip() or "the engine refused the memory command"
++                if msg == "memory expert not enabled":
++                    raise MemoryNotEnabled("memory expert not enabled")
++                if msg == "busy":
++                    raise ModelBusy("a request is still running; try again when it has finished")
++                raise ValueError(msg)
++            if line.startswith("MEM"):
++                return line
++            if time.time() > deadline:
++                raise EngineDied("the engine did not answer the memory command")
++
++    @staticmethod
++    def _memory_fields(line: str) -> dict:
++        out = {}
++        for kv in line.split()[1:]:
++            k, _, v = kv.partition("=")
++            if k:
++                out[k] = v
++        return out
++
++    def memory_info(self) -> dict:
++        """GET /v1/memory/status' engine half: MEMINFO -> the status fields."""
++        out = self._memory_fields(self._memory_command("MEMINFO"))
++        layers = out.get("layers", "")
++        layer_list = []
++        for tok in layers.split(","):
++            tok = tok.strip()
++            if not tok:
++                continue
++            if "-" in tok:
++                a, _, b = tok.partition("-")
++                try:
++                    layer_list.extend(range(int(a), int(b) + 1))
++                except ValueError:
++                    pass
++            else:
++                try:
++                    layer_list.append(int(tok))
++                except ValueError:
++                    pass
++        def as_int(key, default=0):
++            try:
++                return int(out.get(key, default))
++            except (TypeError, ValueError):
++                return default
++        return {"version": out.get("version", ""), "layers": layers, "layer_list": layer_list,
++                "rank": as_int("rank"), "hidden": as_int("hidden"), "bytes": as_int("bytes"),
++                "loaded": as_int("loaded") == 1, "capture": as_int("capture") == 1}
++
++    def memory_load(self, path: str) -> dict:
++        """POST /v1/memory/reload: MEMLOAD <path> -> {"ok": true, "version", "bytes", "ms"}."""
++        out = self._memory_fields(self._memory_command("MEMLOAD " + path, timeout=30.0))
++        return {"version": out.get("version", ""), "bytes": int(out.get("bytes", 0) or 0),
++                "ms": int(out.get("ms", 0) or 0)}
++
++    def memory_capture(self, on: bool) -> dict:
++        out = self._memory_fields(self._memory_command("MEMCAPTURE " + ("1" if on else "0")))
++        return {"on": out.get("on") == "1"}
++
++    def memory_flush(self, directory: str) -> dict:
++        out = self._memory_fields(self._memory_command("MEMFLUSH " + directory, timeout=60.0))
++        return {"layers": out.get("layers", ""), "files": int(out.get("files", 0) or 0)}
++
+     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
+         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
+         (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
+@@ -5470,6 +5557,71 @@
+                 ctl.release()
+             self.fifo.release()
+ 
++    memory_wait_s = 300.0                                # how long a POST /v1/memory/* waits for a running request
++
++    @contextlib.contextmanager
++    def _memory_control(self):
++        """The FIFO and, on a batch engine, the control lines - the same exclusion /v1/vram takes.  A running
++        request makes it raise ModelBusy (the HTTP layer answers 409)."""
++        if not self.fifo.acquire(timeout=self.memory_wait_s):
++            raise ModelBusy("a request is still running; try again when it has finished")
++        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
++        if ctl is not None and not ctl.acquire(timeout=self.memory_wait_s):
++            self.fifo.release()
++            raise ModelBusy("a request is still running; try again when it has finished")
++        if ctl is not None:
++            self.engine._ctl_held = True
++        try:
++            yield
++        finally:
++            if ctl is not None:
++                self.engine._ctl_held = False
++                ctl.release()
++            self.fifo.release()
++
++    def _memory_engine(self):
++        """The engine's MoEMem half; an engine without it (another family, or an old engine) is 'not enabled'."""
++        if not hasattr(self.engine, "memory_info"):
++            raise MemoryNotEnabled("memory expert not enabled")
++        return self.engine
++
++    def memory_status(self) -> dict:
++        """GET /v1/memory/status: the memory expert's configuration and state.  404 when not enabled."""
++        with self._memory_control():
++            if not self.loaded():
++                self.ensure_loaded()
++            try:
++                out = self._memory_engine().memory_info()
++            except MemoryNotEnabled:
++                raise
++            return {"enabled": True, **out}
++
++    def memory_reload(self, path: str) -> dict:
++        """POST /v1/memory/reload: swap the weights file between requests."""
++        with self._memory_control():
++            if not self.loaded():
++                self.ensure_loaded()
++            return {"ok": True, **self._memory_engine().memory_load(path)}
++
++    def memory_flush(self, directory: str) -> dict:
++        """POST /v1/memory/capture/flush: write the captured last-token inputs of every memory layer."""
++        with self._memory_control():
++            if not self.loaded():
++                self.ensure_loaded()
++            engine = self._memory_engine()
++            info = engine.memory_info()
++            out = engine.memory_flush(directory)
++            return {"ok": True, "layers": info.get("layer_list", []), "hidden": info.get("hidden", 0),
++                    "files": [f"cap_{layer}.f32" for layer in info.get("layer_list", [])]}
++
++    def memory_capture_clear(self) -> dict:
++        """POST /v1/memory/capture/clear: the capture buffer is only read at MEMFLUSH, so clearing is a no-op."""
++        with self._memory_control():
++            if not self.loaded():
++                self.ensure_loaded()
++            self._memory_engine()
++            return {"ok": True}
++
+     def _say_died(self, e: Exception) -> None:
+         """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
+         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
+@@ -8323,6 +8475,19 @@
+             elif path == "/v1/status":
+                 if self._authorized():
+                     self._json(200, svc.v1_status())
++            elif path == "/v1/memory/status":
++                if not self._authorized():
++                    return
++                try:
++                    self._json(200, svc.memory_status())
++                except MemoryNotEnabled as e:
++                    self._json(404, {"error": {"message": str(e)}})
++                except ModelBusy as e:
++                    self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
++                except EngineDied as e:
++                    self._json(503, {"error": {"type": "server_error", "message": died_note(e)}})
++                except ValueError as e:
++                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+             else:
+                 self._json(404, {"error": {"message": "not found"}})
+ 
+@@ -8427,6 +8592,31 @@
+                         result = "loaded"
+                     self._json(200, {"status": result, **svc.v1_status()})
+                     return
++                if path in ("/v1/memory/reload", "/v1/memory/capture/flush", "/v1/memory/capture/clear"):
++                    if not self._own_page("the memory expert can be changed"):
++                        return
++                    try:
++                        if path == "/v1/memory/reload":
++                            p = req.get("path")
++                            if not isinstance(p, str) or not p or "\n" in p or "\r" in p or not os.path.isabs(p):
++                                raise ValueError("path: an absolute path to the memory safetensors file")
++                            self._json(200, svc.memory_reload(p))
++                        elif path == "/v1/memory/capture/flush":
++                            d = req.get("dir")
++                            if not isinstance(d, str) or not d or "\n" in d or "\r" in d or not os.path.isabs(d):
++                                raise ValueError("dir: an absolute directory path")
++                            self._json(200, svc.memory_flush(d))
++                        else:
++                            self._json(200, svc.memory_capture_clear())
++                    except MemoryNotEnabled as e:
++                        self._json(404, {"error": {"message": str(e)}})
++                    except ModelBusy as e:
++                        self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
++                    except EngineDied as e:
++                        self._json(503, {"error": {"type": "server_error", "message": died_note(e)}})
++                    except ValueError as e:
++                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
++                    return
+                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
+                     if not self._own_page("the VRAM reserve can be changed"):
+                         return

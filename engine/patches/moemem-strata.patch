@@ -1,0 +1,1399 @@
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index c29380c..d3e1ae6 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -11,6 +11,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
+   target_compile_definitions(strata_core PUBLIC STRATA_HAVE_DFLASH2=1)
++  # the MoEMem memory expert (src/kernels/cuda/memory_expert.cu, include/strata/kernels/memory_expert.hpp)
++  target_compile_definitions(strata_core PUBLIC STRATA_HAVE_MOEMEM=1)
+   if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60)
+     # the runtime device check (src/core/device.cu) admits the cards this build was made for (#236)
+     target_compile_definitions(strata_core PRIVATE STRATA_EXPERIMENTAL_SM60=1)
+@@ -57,6 +59,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   # kernels link `strata_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
+   # reference is the whole point - a kernel checked against another copy of itself proves nothing.
+   add_library(strata_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
++                          src/kernels/cuda/memory_expert.cu
+                           src/kernels/cuda/s_gemv.cu
+                           src/kernels/cuda/s_gemv_pair.cu
+                           src/kernels/cuda/s2_gemv_quads.cu
+diff --git a/engine/include/strata/kernels/memory_expert.hpp b/engine/include/strata/kernels/memory_expert.hpp
+new file mode 100644
+index 0000000..b843062
+--- /dev/null
++++ b/engine/include/strata/kernels/memory_expert.hpp
+@@ -0,0 +1,89 @@
++#pragma once
++
++// Memory expert (MoEMem): a per-layer learned residual adapter applied to the
++// block input activation.  It is an engine-side extension: when built with
++// STRATA_HAVE_MOEMEM the CUDA/HIP build provides the real implementation in
++// src/kernels/cuda/memory_expert.cu; every other build (Metal, SYCL, CPU-only)
++// gets the no-op stubs below so that layer.cpp and prefill.cpp compile
++// unchanged.
++//
++// Math, per token x in R^hidden and layer l:
++//   gate  = sigmoid(dot(gate_w[l], x) / sqrt(hidden) + gate_b[l])
++//   delta = gate * (down[l] @ (up[l] @ x))
++//   x    += delta
++// with up: [rank, hidden] F16, down: [hidden, rank] F16, gate_w: [hidden] F16,
++// gate_b: scalar F32.
++
++#include <string>
++
++namespace strata {
++namespace kernels {
++
++#if defined(STRATA_HAVE_MOEMEM)
++
++// Parse the layer specification ("20-35" or "20,22,24"), store the geometry and
++// load the weights file into host memory when it exists.  A missing file leaves
++// zero weights in place (loaded=0); a malformed file is an error.
++bool memory_expert_configure(const std::string& layers, int rank, int hidden,
++                             const std::string& path, std::string& err);
++
++// Gate values below `threshold` skip the delta computation (capture still
++// happens).  Default 0.01.
++void memory_expert_set_skip_threshold(float threshold);
++
++// Allocate the device weight/capture buffers for every registered device and
++// upload the host weights.  Call once after the stage/device layout is known.
++bool memory_expert_init_devices(std::string& err);
++
++// Record that device `dev` owns layers [lb, le).  Call before
++// memory_expert_init_devices.
++void memory_expert_register_device(int dev, int lb, int le);
++
++void memory_expert_set_capture(bool on);
++bool memory_expert_capture_enabled();
++
++// Apply the memory expert for `layer` to `rows` activations of width `hidden`
++// (row-major, contiguous).  When `capture` is true the input is also copied
++// into the device capture buffer (used by prefill).  Launches only kernels on
++// `stream`, so it is safe inside CUDA graph capture.
++bool memory_expert_apply(int layer, float* x, long long rows, int hidden,
++                         void* stream, bool capture);
++
++// True when prefill must materialize the FP32 block input for `layer` (either
++// because the adapter is active or because the input must be captured).
++bool memory_expert_prefill_active(int layer);
++
++// Handle one MEM* command from the engine's line protocol.  Returns false when
++// `line` is not a MEM* command (so the caller can fall through); otherwise
++// fills `response` with the single response line (no trailing newline) and
++// returns true.  `busy` is the caller's batch_on() state for MEMLOAD.
++bool memory_expert_command(const std::string& line, std::string& response,
++                           bool busy);
++
++bool memory_expert_configured();
++
++#else
++
++inline bool memory_expert_configure(const std::string&, int, int,
++                                    const std::string&, std::string& err) {
++    err = "memory expert support is not built into this engine";
++    return false;
++}
++inline void memory_expert_set_skip_threshold(float) {}
++inline bool memory_expert_init_devices(std::string&) { return true; }
++inline void memory_expert_register_device(int, int, int) {}
++inline void memory_expert_set_capture(bool) {}
++inline bool memory_expert_capture_enabled() { return false; }
++inline bool memory_expert_apply(int, float*, long long, int, void*, bool) {
++    return true;
++}
++inline bool memory_expert_prefill_active(int) { return false; }
++inline bool memory_expert_command(const std::string&, std::string&, bool) {
++    return false;
++}
++inline bool memory_expert_configured() { return false; }
++
++#endif
++
++}  // namespace kernels
++}  // namespace strata
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index d5bad34..bb233a6 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -36,6 +36,7 @@
+ #include "strata/kernels/native_rope.hpp"
+ #include "strata/kernels/native_flash_attn.hpp"
+ #include "strata/kernels/fused_gr.hpp"
++#include "strata/kernels/memory_expert.hpp"
+ #include "strata/kernels/cvec.hpp"
+ #include "strata/kernels/qsa_decode_attn.hpp"
+ #include "strata/kernels/fused_gdn.hpp"
+@@ -2370,6 +2371,17 @@ st_begin(layer, 0, stream);
+     if (w_down[0]->q8_scale || w_up[0]->q8_scale) { err = "STRATA_HC_REQ8 needs the fused hyper-connection read"; return false; }    gr_read(R, (const float*) w_norm[0]->data, NativeDense::hc_bf16_view(*w_down[0], stream, 0, 1),            NativeDense::hc_bf16_view(*w_up[0], stream, 1, 1), (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+     }
+     st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
++    // MoEMem: the memory expert sits on the block input (bb.mixed), after the hyper-connection
++    // read and before the mixer consumes it.  Only the full, unsplit call applies it.
++    if (std::getenv("STRATA_MOEMEM_DEBUG") && (layer == 20 || layer == 35))
++        std::fprintf(stderr, "moemem decode hook layer=%lld run0=%d stage_prefix=%d half=%d mixed=%d\n", (long long) layer,
++                     run0 ? 1 : 0, stage_prefix, half, bb.mixed != nullptr ? 1 : 0);
++    if (run0 && stage_prefix == 0 && half == 0 && bb.mixed != nullptr) {
++        if (!strata::kernels::memory_expert_apply((int) layer, bb.mixed, 1, (int) g.n_embd, stream, true)) {
++            err = "memory expert apply failed";
++            return false;
++        }
++    }
+     if (run1) {
+     st_begin(layer, 1, stream);    if (qsa) {        if (!qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err,                            bb.dump))            return false;    } else {        if (!gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;    }    st_end(layer, 1, stream);    dump_half(bb, g, layer, bb.block_out, 0, g.n_embd, stream);        }
+     if (run2) {
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 1d22b39..673d4f8 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -17,6 +17,7 @@
+ #include "strata/core/pcie_fetch_overlap.hpp"
+ #include "strata/core/doorbell_res.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
++#include "strata/kernels/memory_expert.hpp"
+ #include "strata/core/verify.hpp"
+ #include "strata/core/r9700_q4.hpp"
+ #include "strata/core/kqp_parallel.hpp"
+@@ -2331,6 +2332,7 @@ bool Verifier::prepare_window(int T, bool indexed, bool tree, cuda_provider::Win
+ }
+ 
+ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, cuda_provider::WindowPlan& moe_plan) {
++    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Verifier::record_window T=%d\n", T);
+ #else
+ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+@@ -2920,6 +2922,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+         };
+         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
++        // MoEMem memory expert: learned residual on the block input (after the
++        // hyper-connection read into mixed_, before attention reads it).
++        if (strata::kernels::memory_expert_prefill_active((int) l)) {
++            if (!strata::kernels::memory_expert_apply((int) l, mixed_ + (size_t) tb * N, n, (int) N, cs, true)) {
++                return false;
++            }
++        }
+         // --draft-tap block-input: the tensor this layer's attention reads, after the hyper-connection mix and per-stream norm (gr_read
+         // above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's completed output
+         // in post() instead (df2_tap_gr); each style writes the layer's own tap slot only, so neither can overwrite the other.
+diff --git a/engine/src/kernels/cuda/dense_i8_tc.cu b/engine/src/kernels/cuda/dense_i8_tc.cu
+index 11af2ba..885e90f 100644
+--- a/engine/src/kernels/cuda/dense_i8_tc.cu
++++ b/engine/src/kernels/cuda/dense_i8_tc.cu
+@@ -6752,7 +6752,11 @@ __global__ void __launch_bounds__(256) dense_i8_tc_k256_cpasync_kernel(
+ #endif
+ }
+ 
+-#if !defined(__HIPCC__) && STRATA_DENSE_I8_SM80
++// Keep this block in every CUDA architecture: the host pass has __CUDA_ARCH__
++// undefined (STRATA_DENSE_I8_SM80 == 1) while sm_70 device code has it as 0.
++// The old guard emitted the host-side callers on sm_70 but not the repack
++// kernels, which failed to link. Runtime checks still gate W8A8 on sm_80+.
++#if !defined(__HIPCC__)
+ namespace {
+ // ---- Row-Scaled W8A8 Dense Trunk Verify (mma.sync.m16n8k32, zero inner-loop scale multiplies, cp.async.cg + PDL) ----
+ __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {
+diff --git a/engine/src/kernels/cuda/memory_expert.cu b/engine/src/kernels/cuda/memory_expert.cu
+new file mode 100644
+index 0000000..caaecc0
+--- /dev/null
++++ b/engine/src/kernels/cuda/memory_expert.cu
+@@ -0,0 +1,957 @@
++// src/kernels/cuda/memory_expert.cu - MoEMem memory-expert adapter (CUDA/HIP).
++//
++// Per-layer learned residual on the block input activation:
++//   gate  = sigmoid(dot(gate_w[l], x) / sqrt(hidden) + gate_b[l])
++//   delta = gate * (down[l] @ (up[l] @ x))
++//   x    += delta
++// Weights come from a safetensors file (see docs/CONTRACT.md in the plugin repo):
++//   layers.<L>.up     F16 [rank, hidden]
++//   layers.<L>.down   F16 [hidden, rank]
++//   layers.<L>.gate_w F16 [hidden]
++//   layers.<L>.gate_b F32 [1]
++//
++// Device weight buffers are allocated once (before CUDA graph capture) and
++// MEMLOAD copies new weights into them in place, so decode graphs captured at
++// startup keep pointing at valid memory after a reload.
++
++#include "strata/kernels/memory_expert.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <string>
++#include <vector>
++
++namespace strata::kernels {
++namespace {
++
++constexpr int kMaxRank = 512;
++constexpr int kMaxLayers = 4096;
++constexpr int kBlock = 256;
++
++struct Config {
++    bool configured = false;
++    std::vector<int> layers;
++    int lo = 0, hi = 0;
++    int rank = 0;
++    int hidden = 0;
++    std::string path;
++    std::string version = "v1";
++    bool loaded = false;
++    bool capture = false;
++    bool disabled = false;
++    float skip_threshold = 0.01f;
++    long long bytes = 0;
++};
++
++struct HostWeights {
++    std::vector<float> up;      // [(hi-lo), rank, hidden]
++    std::vector<float> down;    // [(hi-lo), hidden, rank]
++    std::vector<float> gate_w;  // [(hi-lo), hidden]
++    std::vector<float> gate_b;  // [(hi-lo)]
++};
++
++struct DevLayer {
++    float* up = nullptr;
++    float* down = nullptr;
++    float* gate_w = nullptr;
++    float* gate_b = nullptr;
++};
++
++struct DeviceState {
++    int dev = -1;
++    int lb = 0, le = 0;
++    std::vector<DevLayer> layers;  // size hi-lo
++    float* capture = nullptr;      // [(hi-lo), hidden]
++    int* capture_flag = nullptr;   // device-resident 0/1, read by the kernel (graph-safe)
++};
++
++Config g;
++HostWeights g_host;
++std::vector<DeviceState> g_devs;
++
++bool env_flag(const char* name) {
++    const char* v = std::getenv(name);
++    return v != nullptr && (std::string(v) == "1" || std::string(v) == "true" || std::string(v) == "on");
++}
++
++std::string trim(const std::string& s) {
++    size_t a = 0, b = s.size();
++    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
++    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
++    return s.substr(a, b - a);
++}
++
++bool parse_layers(const std::string& spec, std::vector<int>& out, std::string& err) {
++    out.clear();
++    std::string s = trim(spec);
++    if (s.empty()) { err = "empty layer list"; return false; }
++    size_t pos = 0;
++    while (pos <= s.size()) {
++        size_t comma = s.find(',', pos);
++        std::string tok = trim(s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
++        if (!tok.empty()) {
++            size_t dash = tok.find('-');
++            long a = 0, b = 0;
++            if (dash == std::string::npos) {
++                char* end = nullptr;
++                a = std::strtol(tok.c_str(), &end, 10);
++                if (end == tok.c_str() || *end != '\0') { err = "bad layer '" + tok + "'"; return false; }
++                b = a;
++            } else {
++                std::string sa = trim(tok.substr(0, dash)), sb = trim(tok.substr(dash + 1));
++                char* e1 = nullptr; char* e2 = nullptr;
++                a = std::strtol(sa.c_str(), &e1, 10);
++                b = std::strtol(sb.c_str(), &e2, 10);
++                if (e1 == sa.c_str() || *e1 != '\0' || e2 == sb.c_str() || *e2 != '\0' || a > b) {
++                    err = "bad layer range '" + tok + "'";
++                    return false;
++                }
++            }
++            if (a < 0 || b >= kMaxLayers) { err = "layer out of range in '" + tok + "'"; return false; }
++            for (long l = a; l <= b; ++l) out.push_back((int) l);
++        }
++        if (comma == std::string::npos) break;
++        pos = comma + 1;
++    }
++    if (out.empty()) { err = "empty layer list"; return false; }
++    std::sort(out.begin(), out.end());
++    out.erase(std::unique(out.begin(), out.end()), out.end());
++    return true;
++}
++
++std::string format_layers(const std::vector<int>& layers) {
++    if (layers.empty()) return "";
++    bool contiguous = true;
++    for (size_t i = 1; i < layers.size(); ++i)
++        if (layers[i] != layers[i - 1] + 1) { contiguous = false; break; }
++    if (contiguous && layers.size() > 1)
++        return std::to_string(layers.front()) + "-" + std::to_string(layers.back());
++    std::string out;
++    for (size_t i = 0; i < layers.size(); ++i) {
++        if (i) out += ",";
++        out += std::to_string(layers[i]);
++    }
++    return out;
++}
++
++// ---- minimal JSON parser (safetensors header) --------------------------------
++
++struct JsonValue {
++    enum class Type { Null, Bool, Number, String, Array, Object } type = Type::Null;
++    bool boolean = false;
++    double number = 0.0;
++    std::string string;
++    std::vector<JsonValue> array;
++    std::map<std::string, JsonValue> object;
++
++    const JsonValue* find(const std::string& key) const {
++        if (type != Type::Object) return nullptr;
++        auto it = object.find(key);
++        return it == object.end() ? nullptr : &it->second;
++    }
++};
++
++class JsonParser {
++public:
++    JsonParser(const char* begin, const char* end) : p_(begin), end_(end) {}
++
++    bool parse(JsonValue& out, std::string& err) {
++        skip_ws();
++        if (!parse_value(out, 0)) { err = err_.empty() ? "invalid JSON" : err_; return false; }
++        skip_ws();
++        if (p_ != end_) { err = "trailing data after JSON header"; return false; }
++        return true;
++    }
++
++private:
++    const char* p_;
++    const char* end_;
++    std::string err_;
++
++    void skip_ws() {
++        while (p_ < end_ && (*p_ == ' ' || *p_ == '\t' || *p_ == '\n' || *p_ == '\r')) ++p_;
++    }
++
++    bool fail(const char* msg) {
++        if (err_.empty()) err_ = msg;
++        return false;
++    }
++
++    bool parse_value(JsonValue& out, int depth) {
++        if (depth > 64) return fail("JSON nesting too deep");
++        skip_ws();
++        if (p_ >= end_) return fail("unexpected end of JSON");
++        char c = *p_;
++        if (c == '{') return parse_object(out, depth);
++        if (c == '[') return parse_array(out, depth);
++        if (c == '"') { out.type = JsonValue::Type::String; return parse_string(out.string); }
++        if (c == 't' || c == 'f') {
++            if (end_ - p_ >= 4 && std::strncmp(p_, "true", 4) == 0) { out.type = JsonValue::Type::Bool; out.boolean = true; p_ += 4; return true; }
++            if (end_ - p_ >= 5 && std::strncmp(p_, "false", 5) == 0) { out.type = JsonValue::Type::Bool; out.boolean = false; p_ += 5; return true; }
++            return fail("bad literal");
++        }
++        if (c == 'n') {
++            if (end_ - p_ >= 4 && std::strncmp(p_, "null", 4) == 0) { out.type = JsonValue::Type::Null; p_ += 4; return true; }
++            return fail("bad literal");
++        }
++        if (c == '-' || (c >= '0' && c <= '9')) return parse_number(out);
++        return fail("unexpected character in JSON");
++    }
++
++    bool parse_number(JsonValue& out) {
++        const char* start = p_;
++        if (*p_ == '-') ++p_;
++        while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
++        if (p_ < end_ && *p_ == '.') {
++            ++p_;
++            while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
++        }
++        if (p_ < end_ && (*p_ == 'e' || *p_ == 'E')) {
++            ++p_;
++            if (p_ < end_ && (*p_ == '+' || *p_ == '-')) ++p_;
++            while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
++        }
++        std::string s(start, p_);
++        char* e = nullptr;
++        out.type = JsonValue::Type::Number;
++        out.number = std::strtod(s.c_str(), &e);
++        if (e == s.c_str() || *e != '\0') return fail("bad number");
++        return true;
++    }
++
++    static void append_utf8(std::string& out, unsigned cp) {
++        if (cp <= 0x7F) out.push_back((char) cp);
++        else if (cp <= 0x7FF) {
++            out.push_back((char) (0xC0 | (cp >> 6)));
++            out.push_back((char) (0x80 | (cp & 0x3F)));
++        } else if (cp <= 0xFFFF) {
++            out.push_back((char) (0xE0 | (cp >> 12)));
++            out.push_back((char) (0x80 | ((cp >> 6) & 0x3F)));
++            out.push_back((char) (0x80 | (cp & 0x3F)));
++        } else {
++            out.push_back((char) (0xF0 | (cp >> 18)));
++            out.push_back((char) (0x80 | ((cp >> 12) & 0x3F)));
++            out.push_back((char) (0x80 | ((cp >> 6) & 0x3F)));
++            out.push_back((char) (0x80 | (cp & 0x3F)));
++        }
++    }
++
++    bool parse_hex4(unsigned& v) {
++        if (end_ - p_ < 4) return fail("bad unicode escape");
++        v = 0;
++        for (int i = 0; i < 4; ++i) {
++            char c = *p_++;
++            v <<= 4;
++            if (c >= '0' && c <= '9') v |= (unsigned) (c - '0');
++            else if (c >= 'a' && c <= 'f') v |= (unsigned) (c - 'a' + 10);
++            else if (c >= 'A' && c <= 'F') v |= (unsigned) (c - 'A' + 10);
++            else return fail("bad unicode escape");
++        }
++        return true;
++    }
++
++    bool parse_string(std::string& out) {
++        if (p_ >= end_ || *p_ != '"') return fail("expected string");
++        ++p_;
++        out.clear();
++        while (p_ < end_) {
++            char c = *p_++;
++            if (c == '"') return true;
++            if (c == '\\') {
++                if (p_ >= end_) return fail("bad escape");
++                char e = *p_++;
++                switch (e) {
++                    case '"': out.push_back('"'); break;
++                    case '\\': out.push_back('\\'); break;
++                    case '/': out.push_back('/'); break;
++                    case 'b': out.push_back('\b'); break;
++                    case 'f': out.push_back('\f'); break;
++                    case 'n': out.push_back('\n'); break;
++                    case 'r': out.push_back('\r'); break;
++                    case 't': out.push_back('\t'); break;
++                    case 'u': {
++                        unsigned cp = 0;
++                        if (!parse_hex4(cp)) return false;
++                        if (cp >= 0xD800 && cp <= 0xDBFF && end_ - p_ >= 6 && p_[0] == '\\' && p_[1] == 'u') {
++                            p_ += 2;
++                            unsigned lo = 0;
++                            if (!parse_hex4(lo)) return false;
++                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
++                        }
++                        append_utf8(out, cp);
++                        break;
++                    }
++                    default: return fail("unknown escape");
++                }
++            } else {
++                out.push_back(c);
++            }
++        }
++        return fail("unterminated string");
++    }
++
++    bool parse_array(JsonValue& out, int depth) {
++        out.type = JsonValue::Type::Array;
++        ++p_;
++        skip_ws();
++        if (p_ < end_ && *p_ == ']') { ++p_; return true; }
++        while (true) {
++            JsonValue v;
++            if (!parse_value(v, depth + 1)) return false;
++            out.array.push_back(std::move(v));
++            skip_ws();
++            if (p_ >= end_) return fail("unterminated array");
++            if (*p_ == ',') { ++p_; continue; }
++            if (*p_ == ']') { ++p_; return true; }
++            return fail("bad array");
++        }
++    }
++
++    bool parse_object(JsonValue& out, int depth) {
++        out.type = JsonValue::Type::Object;
++        ++p_;
++        skip_ws();
++        if (p_ < end_ && *p_ == '}') { ++p_; return true; }
++        while (true) {
++            skip_ws();
++            std::string key;
++            if (!parse_string(key)) return false;
++            skip_ws();
++            if (p_ >= end_ || *p_ != ':') return fail("expected ':'");
++            ++p_;
++            JsonValue v;
++            if (!parse_value(v, depth + 1)) return false;
++            out.object[key] = std::move(v);
++            skip_ws();
++            if (p_ >= end_) return fail("unterminated object");
++            if (*p_ == ',') { ++p_; continue; }
++            if (*p_ == '}') { ++p_; return true; }
++            return fail("bad object");
++        }
++    }
++};
++
++// ---- safetensors reader ------------------------------------------------------
++
++struct TensorMeta {
++    std::string dtype;
++    std::vector<long long> shape;
++    long long begin = 0, end = 0;
++};
++
++struct MemoryFile {
++    std::map<std::string, TensorMeta> tensors;
++    std::map<std::string, std::string> metadata;
++    std::vector<char> data;  // the whole file
++    size_t data_offset = 0;
++};
++
++bool read_whole_file(const std::string& path, std::vector<char>& out, std::string& err) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) { err = "cannot open " + path; return false; }
++    f.seekg(0, std::ios::end);
++    std::streamoff size = f.tellg();
++    if (size < 8) { err = "file is too small to be safetensors: " + path; return false; }
++    if (size > (std::streamoff) (4LL << 30)) { err = "file is too large: " + path; return false; }
++    f.seekg(0, std::ios::beg);
++    out.resize((size_t) size);
++    if (!f.read(out.data(), size)) { err = "cannot read " + path; return false; }
++    return true;
++}
++
++bool parse_safetensors(const std::string& path, MemoryFile& mf, std::string& err) {
++    if (!read_whole_file(path, mf.data, err)) return false;
++    if (mf.data.size() < 8) { err = "file is too small to be safetensors"; return false; }
++    unsigned char* b = (unsigned char*) mf.data.data();
++    unsigned long long hlen = 0;
++    for (int i = 0; i < 8; ++i) hlen |= (unsigned long long) b[i] << (8 * i);
++    if (hlen == 0 || hlen > (unsigned long long) mf.data.size() - 8 || hlen > (256ULL << 20)) {
++        err = "invalid safetensors header length";
++        return false;
++    }
++    std::string header(mf.data.data() + 8, (size_t) hlen);
++    mf.data_offset = 8 + (size_t) hlen;
++    JsonValue root;
++    std::string jerr;
++    JsonParser parser(header.data(), header.data() + header.size());
++    if (!parser.parse(root, jerr)) { err = "invalid safetensors header: " + jerr; return false; }
++    if (root.type != JsonValue::Type::Object) { err = "safetensors header is not an object"; return false; }
++    for (const auto& kv : root.object) {
++        if (kv.first == "__metadata__") {
++            if (kv.second.type == JsonValue::Type::Object) {
++                for (const auto& mk : kv.second.object) {
++                    if (mk.second.type == JsonValue::Type::String) mf.metadata[mk.first] = mk.second.string;
++                }
++            }
++            continue;
++        }
++        const JsonValue& v = kv.second;
++        if (v.type != JsonValue::Type::Object) { err = "bad tensor entry '" + kv.first + "'"; return false; }
++        TensorMeta t;
++        const JsonValue* dt = v.find("dtype");
++        const JsonValue* sh = v.find("shape");
++        const JsonValue* off = v.find("data_offsets");
++        if (!dt || dt->type != JsonValue::Type::String) { err = "tensor '" + kv.first + "' has no dtype"; return false; }
++        t.dtype = dt->string;
++        if (sh && sh->type == JsonValue::Type::Array) {
++            for (const auto& d : sh->array)
++                if (d.type == JsonValue::Type::Number) t.shape.push_back((long long) d.number);
++                else { err = "tensor '" + kv.first + "' has a bad shape"; return false; }
++        } else { err = "tensor '" + kv.first + "' has no shape"; return false; }
++        if (off && off->type == JsonValue::Type::Array && off->array.size() == 2 &&
++            off->array[0].type == JsonValue::Type::Number && off->array[1].type == JsonValue::Type::Number) {
++            t.begin = (long long) off->array[0].number;
++            t.end = (long long) off->array[1].number;
++        } else { err = "tensor '" + kv.first + "' has bad data_offsets"; return false; }
++        if (t.begin < 0 || t.end < t.begin || (unsigned long long) t.end > mf.data.size() - mf.data_offset) {
++            err = "tensor '" + kv.first + "' data_offsets are out of bounds";
++            return false;
++        }
++        mf.tensors[kv.first] = std::move(t);
++    }
++    return true;
++}
++
++float half_bits_to_float(unsigned short bits) {
++    __half h;
++    std::memcpy(&h, &bits, sizeof(h));
++    return __half2float(h);
++}
++
++bool tensor_floats(const MemoryFile& mf, const std::string& name, const char* want_dtype,
++                   long long expected_elems, std::vector<float>& out, std::string& err) {
++    auto it = mf.tensors.find(name);
++    if (it == mf.tensors.end()) { err = "missing tensor '" + name + "'"; return false; }
++    const TensorMeta& t = it->second;
++    if (t.dtype != want_dtype) { err = "tensor '" + name + "' has dtype " + t.dtype + ", expected " + want_dtype; return false; }
++    long long elems = 1;
++    for (long long d : t.shape) elems *= d;
++    if (elems != expected_elems) { err = "tensor '" + name + "' has " + std::to_string(elems) + " elements, expected " + std::to_string(expected_elems); return false; }
++    long long bytes = t.end - t.begin;
++    if (std::string(want_dtype) == "F16" && bytes != elems * 2) { err = "tensor '" + name + "' byte size mismatch"; return false; }
++    if (std::string(want_dtype) == "F32" && bytes != elems * 4) { err = "tensor '" + name + "' byte size mismatch"; return false; }
++    const char* p = mf.data.data() + mf.data_offset + t.begin;
++    out.resize((size_t) elems);
++    if (std::string(want_dtype) == "F16") {
++        for (long long i = 0; i < elems; ++i) {
++            unsigned short bits;
++            std::memcpy(&bits, p + i * 2, 2);
++            out[(size_t) i] = half_bits_to_float(bits);
++        }
++    } else {
++        std::memcpy(out.data(), p, (size_t) bytes);
++    }
++    return true;
++}
++
++// Load and validate a memory file against the startup geometry.  `version` and
++// `bytes` are returned for the response lines.
++bool load_memory_file(const std::string& path, HostWeights& out, std::string& version,
++                      long long& bytes, std::string& err) {
++    MemoryFile mf;
++    if (!parse_safetensors(path, mf, err)) return false;
++    auto meta = [&](const char* key) -> std::string {
++        auto it = mf.metadata.find(key);
++        return it == mf.metadata.end() ? std::string() : it->second;
++    };
++    if (meta("format").empty() || meta("format") == "moemem-1") {
++        // accepted
++    } else {
++        err = "unsupported memory file format '" + meta("format") + "'";
++        return false;
++    }
++    if (meta("layers").empty() || meta("rank").empty() || meta("hidden").empty()) {
++        err = "memory file metadata is missing layers/rank/hidden";
++        return false;
++    }
++    std::vector<int> flayers;
++    std::string perr;
++    if (!parse_layers(meta("layers"), flayers, perr)) { err = "memory file metadata layers: " + perr; return false; }
++    if (flayers != g.layers) {
++        err = "memory file layers (" + format_layers(flayers) + ") do not match the configured layers (" + format_layers(g.layers) + "); restart the engine";
++        return false;
++    }
++    char* e = nullptr;
++    long frank = std::strtol(meta("rank").c_str(), &e, 10);
++    if (e == meta("rank").c_str() || *e != '\0' || frank != g.rank) {
++        err = "memory file rank (" + meta("rank") + ") does not match the configured rank (" + std::to_string(g.rank) + "); restart the engine";
++        return false;
++    }
++    long fhidden = std::strtol(meta("hidden").c_str(), &e, 10);
++    if (e == meta("hidden").c_str() || *e != '\0' || fhidden != g.hidden) {
++        err = "memory file hidden (" + meta("hidden") + ") does not match the configured hidden (" + std::to_string(g.hidden) + "); restart the engine";
++        return false;
++    }
++    version = meta("version").empty() ? std::string("v1") : meta("version");
++    const size_t L = (size_t) (g.hi - g.lo);
++    HostWeights next;
++    next.up.assign(L * (size_t) g.rank * (size_t) g.hidden, 0.0f);
++    next.down.assign(L * (size_t) g.rank * (size_t) g.hidden, 0.0f);
++    next.gate_w.assign(L * (size_t) g.hidden, 0.0f);
++    next.gate_b.assign(L, 0.0f);
++    bytes = 0;
++    for (int layer : g.layers) {
++        const size_t idx = (size_t) (layer - g.lo);
++        const std::string base = "layers." + std::to_string(layer) + ".";
++        std::vector<float> tmp;
++        const long long rw = (long long) g.rank * g.hidden;
++        if (!tensor_floats(mf, base + "up", "F16", rw, tmp, err)) return false;
++        std::memcpy(&next.up[idx * (size_t) rw], tmp.data(), (size_t) rw * sizeof(float));
++        if (!tensor_floats(mf, base + "down", "F16", rw, tmp, err)) return false;
++        std::memcpy(&next.down[idx * (size_t) rw], tmp.data(), (size_t) rw * sizeof(float));
++        if (!tensor_floats(mf, base + "gate_w", "F16", g.hidden, tmp, err)) return false;
++        std::memcpy(&next.gate_w[idx * (size_t) g.hidden], tmp.data(), (size_t) g.hidden * sizeof(float));
++        if (!tensor_floats(mf, base + "gate_b", "F32", 1, tmp, err)) return false;
++        next.gate_b[idx] = tmp[0];
++        bytes += rw * 2 * 2 + (long long) g.hidden * 2 + 4;
++    }
++    out = std::move(next);
++    return true;
++}
++
++// ---- device helpers ----------------------------------------------------------
++
++bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
++    if (e == cudaSuccess) return true;
++    err = std::string("memory expert: ") + what + ": " + cudaGetErrorString(e);
++    return false;
++}
++
++struct HostDeviceGuard {
++    int prev = -1;
++    bool switched = false;
++    explicit HostDeviceGuard(int dev) {
++        if (cudaGetDevice(&prev) == cudaSuccess && prev != dev) {
++            if (cudaSetDevice(dev) == cudaSuccess) switched = true;
++        }
++    }
++    ~HostDeviceGuard() {
++        if (switched) cudaSetDevice(prev);
++    }
++};
++
++bool alloc_layer_buffers(DevLayer& dl, const Config& c, std::string& err) {
++    const size_t rw = (size_t) c.rank * (size_t) c.hidden;
++    if (!cuda_ok(cudaMalloc((void**) &dl.up, rw * sizeof(float)), "cudaMalloc(up)", err)) return false;
++    if (!cuda_ok(cudaMalloc((void**) &dl.down, rw * sizeof(float)), "cudaMalloc(down)", err)) return false;
++    if (!cuda_ok(cudaMalloc((void**) &dl.gate_w, (size_t) c.hidden * sizeof(float)), "cudaMalloc(gate_w)", err)) return false;
++    if (!cuda_ok(cudaMalloc((void**) &dl.gate_b, sizeof(float)), "cudaMalloc(gate_b)", err)) return false;
++    return true;
++}
++
++bool upload_layer(const DevLayer& dl, const HostWeights& h, size_t idx, const Config& c, std::string& err) {
++    const size_t rw = (size_t) c.rank * (size_t) c.hidden;
++    if (!cuda_ok(cudaMemcpy(dl.up, &h.up[idx * rw], rw * sizeof(float), cudaMemcpyHostToDevice), "copy up", err)) return false;
++    if (!cuda_ok(cudaMemcpy(dl.down, &h.down[idx * rw], rw * sizeof(float), cudaMemcpyHostToDevice), "copy down", err)) return false;
++    if (!cuda_ok(cudaMemcpy(dl.gate_w, &h.gate_w[idx * (size_t) c.hidden], (size_t) c.hidden * sizeof(float), cudaMemcpyHostToDevice), "copy gate_w", err)) return false;
++    if (!cuda_ok(cudaMemcpy(dl.gate_b, &h.gate_b[idx], sizeof(float), cudaMemcpyHostToDevice), "copy gate_b", err)) return false;
++    return true;
++}
++
++bool zero_layer(const DevLayer& dl, const Config& c, std::string& err) {
++    const size_t rw = (size_t) c.rank * (size_t) c.hidden;
++    if (!cuda_ok(cudaMemset(dl.up, 0, rw * sizeof(float)), "memset up", err)) return false;
++    if (!cuda_ok(cudaMemset(dl.down, 0, rw * sizeof(float)), "memset down", err)) return false;
++    if (!cuda_ok(cudaMemset(dl.gate_w, 0, (size_t) c.hidden * sizeof(float)), "memset gate_w", err)) return false;
++    if (!cuda_ok(cudaMemset(dl.gate_b, 0, sizeof(float)), "memset gate_b", err)) return false;
++    return true;
++}
++
++bool init_devices_locked(std::string& err) {
++    if (g_devs.empty()) { err = "memory expert: no devices registered"; return false; }
++    const size_t L = (size_t) (g.hi - g.lo);
++    for (auto& d : g_devs) {
++        HostDeviceGuard guard(d.dev);
++        if (d.dev < 0) { err = "memory expert: bad device"; return false; }
++        d.layers.assign(L, DevLayer{});
++        for (int l = g.lo; l < g.hi; ++l) {
++            if (l < d.lb || l >= d.le) continue;
++            DevLayer& dl = d.layers[(size_t) (l - g.lo)];
++            if (!alloc_layer_buffers(dl, g, err)) return false;
++            if (g.loaded) {
++                if (!upload_layer(dl, g_host, (size_t) (l - g.lo), g, err)) return false;
++            } else {
++                if (!zero_layer(dl, g, err)) return false;
++            }
++        }
++        if (!cuda_ok(cudaMalloc((void**) &d.capture, L * (size_t) g.hidden * sizeof(float)), "cudaMalloc(capture)", err)) return false;
++        if (!cuda_ok(cudaMemset(d.capture, 0, L * (size_t) g.hidden * sizeof(float)), "memset(capture)", err)) return false;
++        if (!cuda_ok(cudaMalloc((void**) &d.capture_flag, sizeof(int)), "cudaMalloc(capture_flag)", err)) return false;
++        const int flag = g.capture ? 1 : 0;
++        if (!cuda_ok(cudaMemcpy(d.capture_flag, &flag, sizeof(int), cudaMemcpyHostToDevice), "copy capture_flag", err)) return false;
++    }
++    return true;
++}
++
++bool sync_capture_flags_locked(std::string& err) {
++    const int flag = g.capture ? 1 : 0;
++    for (auto& d : g_devs) {
++        if (d.capture_flag == nullptr) continue;
++        HostDeviceGuard guard(d.dev);
++        if (!cuda_ok(cudaMemcpy(d.capture_flag, &flag, sizeof(int), cudaMemcpyHostToDevice), "copy capture_flag", err)) return false;
++    }
++    return true;
++}
++
++bool reload_weights_locked(const std::string& path, std::string& version, long long& bytes, std::string& err) {
++    HostWeights next;
++    if (!load_memory_file(path, next, version, bytes, err)) return false;
++    struct Stage {
++        int dev = -1;
++        int layer = -1;
++        DevLayer dl;
++    };
++    std::vector<Stage> stages;
++    auto free_stages = [&]() {
++        for (auto& s : stages) {
++            if (s.dl.up) cudaFree(s.dl.up);
++            if (s.dl.down) cudaFree(s.dl.down);
++            if (s.dl.gate_w) cudaFree(s.dl.gate_w);
++            if (s.dl.gate_b) cudaFree(s.dl.gate_b);
++        }
++        stages.clear();
++    };
++    // Phase 1: allocate staging buffers and upload the new host weights.
++    for (auto& d : g_devs) {
++        HostDeviceGuard guard(d.dev);
++        for (int l = d.lb; l < d.le; ++l) {
++            if (l < g.lo || l >= g.hi) continue;
++            if (std::find(g.layers.begin(), g.layers.end(), l) == g.layers.end()) continue;
++            Stage s;
++            s.dev = d.dev;
++            s.layer = l;
++            if (!alloc_layer_buffers(s.dl, g, err)) { free_stages(); return false; }
++            if (!upload_layer(s.dl, next, (size_t) (l - g.lo), g, err)) { free_stages(); return false; }
++            stages.push_back(s);
++        }
++    }
++    // Phase 2: device-to-device copy into the stable buffers the decode graphs captured.
++    bool ok = true;
++    for (auto& s : stages) {
++        HostDeviceGuard guard(s.dev);
++        DevLayer* target = nullptr;
++        for (auto& d : g_devs) {
++            if (d.dev != s.dev) continue;
++            target = &d.layers[(size_t) (s.layer - g.lo)];
++            break;
++        }
++        if (target == nullptr) { err = "memory expert: layer has no device buffer"; ok = false; break; }
++        const size_t rw = (size_t) g.rank * (size_t) g.hidden;
++        if (!cuda_ok(cudaMemcpy(target->up, s.dl.up, rw * sizeof(float), cudaMemcpyDeviceToDevice), "copy up to weights", err) ||
++            !cuda_ok(cudaMemcpy(target->down, s.dl.down, rw * sizeof(float), cudaMemcpyDeviceToDevice), "copy down to weights", err) ||
++            !cuda_ok(cudaMemcpy(target->gate_w, s.dl.gate_w, (size_t) g.hidden * sizeof(float), cudaMemcpyDeviceToDevice), "copy gate_w to weights", err) ||
++            !cuda_ok(cudaMemcpy(target->gate_b, s.dl.gate_b, sizeof(float), cudaMemcpyDeviceToDevice), "copy gate_b to weights", err)) {
++            ok = false;
++            break;
++        }
++    }
++    free_stages();
++    if (!ok) return false;
++    g_host = std::move(next);
++    g.version = version;
++    g.bytes = bytes;
++    g.loaded = true;
++    return true;
++}
++
++// ---- kernel ------------------------------------------------------------------
++
++__device__ __forceinline__ float warp_sum(float v) {
++    for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down_sync(0xffffffffu, v, offset);
++    return v;
++}
++
++// One block per row.  The block computes the gate with a block reduction, then
++// (unless the gate is below the threshold) the low-rank delta with one warp per
++// rank row and a final rank-length dot per output column.  `capture` copies the
++// row `capture_row` of x into `cap` (the prefill hook passes the last token).
++__global__ void memory_expert_kernel(const float* __restrict__ x, float* __restrict__ out,
++                                     const float* __restrict__ up, const float* __restrict__ down,
++                                     const float* __restrict__ gate_w, const float* __restrict__ gate_b,
++                                     int hidden, int rank, float inv_sqrt_hidden, float threshold,
++                                     int apply, const int* __restrict__ cap_flag,
++                                     float* __restrict__ cap, int capture_row) {
++    __shared__ float sh_rank[kMaxRank];
++    __shared__ float sh_red[32];
++    __shared__ float sh_gate;
++
++    const int tid = (int) threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int nwarps = (int) (blockDim.x >> 5);
++    const long long row = (long long) blockIdx.x;
++    const float* xr = x + row * hidden;
++    float* orow = out + row * hidden;
++
++    if (cap != nullptr && cap_flag != nullptr && *cap_flag != 0 && row == capture_row) {
++        for (int i = tid; i < hidden; i += (int) blockDim.x) cap[i] = xr[i];
++    }
++    if (!apply) return;
++
++    float dot = 0.0f;
++    for (int i = tid; i < hidden; i += (int) blockDim.x) dot += gate_w[i] * xr[i];
++    dot = warp_sum(dot);
++    if (lane == 0) sh_red[warp] = dot;
++    __syncthreads();
++    if (warp == 0) {
++        float v = lane < nwarps ? sh_red[lane] : 0.0f;
++        v = warp_sum(v);
++        if (lane == 0) {
++            float z = v * inv_sqrt_hidden + gate_b[0];
++            sh_gate = 1.0f / (1.0f + expf(-z));
++        }
++    }
++    __syncthreads();
++    if (!apply) return;
++    const float gate = sh_gate;
++    if (gate < threshold) return;
++
++    for (int r = warp; r < rank; r += nwarps) {
++        float sum = 0.0f;
++        const float* rowp = up + (long long) r * hidden;
++        for (int i = lane; i < hidden; i += 32) sum += rowp[i] * xr[i];
++        sum = warp_sum(sum);
++        if (lane == 0) sh_rank[r] = sum;
++    }
++    __syncthreads();
++    for (int j = tid; j < hidden; j += (int) blockDim.x) {
++        float d = 0.0f;
++        const float* dp = down + (long long) j * rank;
++        for (int r = 0; r < rank; ++r) d += dp[r] * sh_rank[r];
++        orow[j] = xr[j] + gate * d;
++    }
++}
++
++bool layer_configured(int layer) {
++    return layer >= g.lo && layer < g.hi &&
++           std::find(g.layers.begin(), g.layers.end(), layer) != g.layers.end();
++}
++
++DeviceState* owner_of(int layer) {
++    for (auto& d : g_devs)
++        if (layer >= d.lb && layer < d.le) return &d;
++    return nullptr;
++}
++
++}  // namespace
++
++void memory_expert_set_skip_threshold(float threshold) { g.skip_threshold = threshold; }
++
++bool memory_expert_configured() { return g.configured; }
++
++bool memory_expert_configure(const std::string& layers, int rank, int hidden,
++                             const std::string& path, std::string& err) {
++    if (g.configured) { err = "memory expert is already configured"; return false; }
++    if (rank < 1 || rank > kMaxRank) { err = "memory expert: rank must be in [1, " + std::to_string(kMaxRank) + "]"; return false; }
++    if (hidden < 1 || hidden > (1 << 20)) { err = "memory expert: hidden must be positive"; return false; }
++    std::vector<int> parsed;
++    std::string perr;
++    if (!parse_layers(layers, parsed, perr)) { err = "memory expert: " + perr; return false; }
++    g.layers = parsed;
++    g.lo = parsed.front();
++    g.hi = parsed.back() + 1;
++    g.rank = rank;
++    g.hidden = hidden;
++    g.path = path;
++    g.capture = env_flag("STRATA_MOEMEM_CAPTURE");
++    g.disabled = env_flag("STRATA_MOEMEM_DISABLE");
++    const size_t L = (size_t) (g.hi - g.lo);
++    g_host.up.assign(L * (size_t) rank * (size_t) hidden, 0.0f);
++    g_host.down.assign(L * (size_t) rank * (size_t) hidden, 0.0f);
++    g_host.gate_w.assign(L * (size_t) hidden, 0.0f);
++    g_host.gate_b.assign(L, 0.0f);
++    g.loaded = false;
++    g.bytes = 0;
++    if (!path.empty()) {
++        std::error_code ec;
++        if (std::filesystem::exists(path, ec)) {
++            HostWeights next;
++            std::string version;
++            long long bytes = 0;
++            std::string lerr;
++            if (!load_memory_file(path, next, version, bytes, lerr)) {
++                err = "memory expert: " + lerr;
++                return false;
++            }
++            g_host = std::move(next);
++            g.version = version;
++            g.bytes = bytes;
++            g.loaded = true;
++        }
++    }
++    g.configured = true;
++    return true;
++}
++
++void memory_expert_register_device(int dev, int lb, int le) {
++    for (auto& d : g_devs) {
++        if (d.dev == dev) {
++            d.lb = std::min(d.lb, lb);
++            d.le = std::max(d.le, le);
++            return;
++        }
++    }
++    DeviceState d;
++    d.dev = dev;
++    d.lb = lb;
++    d.le = le;
++    g_devs.push_back(std::move(d));
++}
++
++bool memory_expert_init_devices(std::string& err) {
++    if (!g.configured) return true;
++    return init_devices_locked(err);
++}
++
++void memory_expert_set_capture(bool on) {
++    g.capture = on;
++    std::string err;
++    sync_capture_flags_locked(err);
++}
++bool memory_expert_capture_enabled() { return g.capture; }
++
++bool memory_expert_prefill_active(int layer) {
++    // Always true for configured layers so that the launch is present in captured
++    // decode graphs; the kernel reads the device-resident capture flag and the
++    // baked apply flag, so MEMCAPTURE/MEMLOAD take effect on graph replay.
++    if (!g.configured || !layer_configured(layer)) return false;
++    return true;
++}
++
++bool memory_expert_apply(int layer, float* x, long long rows, int hidden,
++                         void* stream, bool capture) {
++    if (!g.configured || x == nullptr || rows <= 0 || hidden != g.hidden) return true;
++    if (!layer_configured(layer)) return true;
++    const bool apply = !g.disabled;
++    if (env_flag("STRATA_MOEMEM_DEBUG")) {
++        static int dbg_n = 0;
++        if (dbg_n++ < 40)
++            std::fprintf(stderr, "memory_expert_apply layer=%d rows=%lld hidden=%d capture_req=%d apply=%d capture=%d\n",
++                         layer, rows, hidden, capture ? 1 : 0, apply ? 1 : 0, g.capture ? 1 : 0);
++    }
++    DeviceState* d = owner_of(layer);
++    if (d == nullptr) return true;
++    DevLayer& dl = d->layers[(size_t) (layer - g.lo)];
++    if (dl.up == nullptr) return true;
++    int prev = -1;
++    if (cudaGetDevice(&prev) != cudaSuccess) return false;
++    const bool switched = prev != d->dev;
++    if (switched && cudaSetDevice(d->dev) != cudaSuccess) return false;
++    float* cap = capture ? d->capture + (size_t) (layer - g.lo) * (size_t) hidden : nullptr;
++    const int* cap_flag = capture ? d->capture_flag : nullptr;
++    const int capture_row = (int) (rows - 1);
++    memory_expert_kernel<<<(unsigned) rows, kBlock, 0, (cudaStream_t) stream>>>(
++        x, x, dl.up, dl.down, dl.gate_w, dl.gate_b, hidden, g.rank,
++        1.0f / std::sqrt((float) hidden), g.skip_threshold, apply ? 1 : 0,
++        cap_flag, cap, capture_row);
++    cudaError_t e = cudaGetLastError();
++    if (switched) cudaSetDevice(prev);
++    return e == cudaSuccess;
++}
++
++// ---- line-protocol commands --------------------------------------------------
++
++bool memory_expert_command(const std::string& line, std::string& response, bool busy) {
++    if (line.rfind("MEM", 0) != 0) return false;
++    if (!g.configured) {
++        response = "MERR memory expert not enabled";
++        return true;
++    }
++    std::string cmd = line;
++    while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n')) cmd.pop_back();
++    if (cmd == "MEMINFO" || cmd.rfind("MEMINFO ", 0) == 0) {
++        response = "MEMINFO version=" + g.version + " layers=" + format_layers(g.layers) +
++                   " rank=" + std::to_string(g.rank) + " hidden=" + std::to_string(g.hidden) +
++                   " bytes=" + std::to_string(g.bytes) + " loaded=" + (g.loaded ? "1" : "0") +
++                   " capture=" + (g.capture ? "1" : "0");
++        return true;
++    }
++    if (cmd.rfind("MEMLOAD ", 0) == 0) {
++        if (busy) { response = "MERR busy"; return true; }
++        const std::string path = trim(cmd.substr(8));
++        if (path.empty()) { response = "MERR MEMLOAD needs a path"; return true; }
++        const auto t0 = std::chrono::steady_clock::now();
++        std::string version, err;
++        long long bytes = 0;
++        if (!reload_weights_locked(path, version, bytes, err)) { response = "MERR " + err; return true; }
++        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
++        response = "MEMLOADED version=" + version + " bytes=" + std::to_string(bytes) + " ms=" + std::to_string(ms);
++        return true;
++    }
++    if (cmd.rfind("MEMCAPTURE", 0) == 0) {
++        const std::string arg = trim(cmd.size() > 10 ? cmd.substr(10) : std::string());
++        if (arg == "0") g.capture = false;
++        else if (arg == "1") g.capture = true;
++        else { response = "MERR MEMCAPTURE expects 0 or 1"; return true; }
++        std::string err;
++        if (!sync_capture_flags_locked(err)) { response = "MERR " + err; return true; }
++        response = std::string("MEMCAPTURED on=") + (g.capture ? "1" : "0");
++        return true;
++    }
++    if (cmd.rfind("MEMFLUSH", 0) == 0) {
++        if (!g.capture) { response = "MERR capture off"; return true; }
++        const std::string dir = trim(cmd.size() > 8 ? cmd.substr(8) : std::string());
++        if (dir.empty()) { response = "MERR MEMFLUSH needs a directory"; return true; }
++        std::error_code ec;
++        std::filesystem::create_directories(dir, ec);
++        if (ec) { response = "MERR cannot create " + dir + ": " + ec.message(); return true; }
++        std::vector<std::string> files;
++        for (int layer : g.layers) {
++            DeviceState* d = owner_of(layer);
++            if (d == nullptr || d->capture == nullptr) {
++                response = "MERR no capture buffer for layer " + std::to_string(layer);
++                return true;
++            }
++            HostDeviceGuard guard(d->dev);
++            std::vector<float> host((size_t) g.hidden, 0.0f);
++            cudaError_t e = cudaMemcpy(host.data(), d->capture + (size_t) (layer - g.lo) * (size_t) g.hidden,
++                                       (size_t) g.hidden * sizeof(float), cudaMemcpyDeviceToHost);
++            if (e != cudaSuccess) {
++                response = std::string("MERR capture read: ") + cudaGetErrorString(e);
++                return true;
++            }
++            const std::string name = "cap_" + std::to_string(layer) + ".f32";
++            const std::string path = dir + "/" + name;
++            std::ofstream f(path, std::ios::binary | std::ios::trunc);
++            if (!f || !f.write((const char*) host.data(), (std::streamsize) (host.size() * sizeof(float)))) {
++                response = "MERR cannot write " + path;
++                return true;
++            }
++            files.push_back(name);
++        }
++        std::string meta = "{\"layers\":[";
++        for (size_t i = 0; i < g.layers.size(); ++i) {
++            if (i) meta += ",";
++            meta += std::to_string(g.layers[i]);
++        }
++        meta += "],\"hidden\":" + std::to_string(g.hidden) + ",\"files\":[";
++        for (size_t i = 0; i < files.size(); ++i) {
++            if (i) meta += ",";
++            meta += "\"" + files[i] + "\"";
++        }
++        meta += "],\"captured\":true}\n";
++        {
++            std::ofstream f(dir + "/capture.json", std::ios::binary | std::ios::trunc);
++            if (!f || !f.write(meta.data(), (std::streamsize) meta.size())) {
++                response = "MERR cannot write capture.json";
++                return true;
++            }
++        }
++        response = "MEMFLUSHED layers=" + format_layers(g.layers) + " files=" + std::to_string(files.size());
++        return true;
++    }
++    response = "MERR unknown memory command";
++    return true;
++}
++
++}  // namespace strata::kernels
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index bbb2e6e..a016d02 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -45,6 +45,7 @@
+ #include "strata/core/dispatch_stats.hpp"
+ #if defined(STRATA_HAVE_DFLASH2)
+ #include "strata/kernels/dflash2.hpp"
++#include "strata/kernels/memory_expert.hpp"
+ #endif
+ #include "strata/prefill/warm_policy.hpp"
+ #include "strata/prefill/share_rules.hpp"
+@@ -5092,6 +5093,7 @@ struct KvaTap {
+ }  // namespace
+ 
+ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
++    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Prefill::run_impl called n=%lld\n", (long long) n);
+     err.clear();
+     // force_chunk is for this run only: taken before any early return can leave it to the next one
+     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
+@@ -6547,6 +6549,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     need_mixed_f32 = true;
+ #endif
+ #endif
++                if (half == 0 && strata::kernels::memory_expert_prefill_active((int) l)) need_mixed_f32 = true;
+                 float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
+                 uint16_t* const mixed_h_out = need_mixed_h ? m.mixed_h : nullptr;
+                 bool upmixed = false;
+@@ -6669,6 +6672,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                                               (int64_t) tap_local_.size() * N, N, 1, (int) land_rows, tap_land_stride_, m.cs);
+                 }
+ #endif
++                // MoEMem: apply the memory expert to the block input of every prompt token (rows = T,
++                // width = N), capturing the last token for training.  Regenerate the FP16/BF16 images the
++                // mixer and the FFN front read afterwards.
++                if (std::getenv("STRATA_MOEMEM_DEBUG") && (l == 20 || l == 35))
++                    std::fprintf(stderr, "moemem prefill hook layer=%lld half=%d active=%d T=%lld\n", (long long) l, half,
++                                 strata::kernels::memory_expert_prefill_active((int) l) ? 1 : 0, (long long) T);
++                if (half == 0 && strata::kernels::memory_expert_prefill_active((int) l)) {
++                    if (!strata::kernels::memory_expert_apply((int) l, m.mixed, T, (int) N, m.cs, true)) {
++                        err = "memory expert apply failed";
++                        return false;
++                    }
++                    if (m.mixed_h != nullptr) strata::prefill::to_f16(m.mixed, m.mixed_h, T * N, m.cs);
++                    if (m.mixed_bf != nullptr) strata::prefill::to_bf16(m.mixed, m.mixed_bf, T * N, m.cs, m.mixed_bf_lo);
++                }
+                 if (half == 0 && !core::is_qsa_layer(g, l)) {
+                     // ======================= GDN =======================
+                     const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
+@@ -11256,6 +11273,8 @@ void Prefill::lm_release_chain() {
+ }
+ 
+ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
++    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Prefill::run_layer_major called\n");
++
+     Seg one;
+     one.tokens = tokens;
+     one.n = n;
+@@ -11268,6 +11287,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
+ // session (GDN / QSA / PLE state), and the layer's experts are staged ONCE for every sub-chunk of the super-chunk -
+ // the streamed experts cost is shared by the prompts.  A single segment with no sessions given is exactly the usual run.
+ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
++    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Prefill::run_multi called\n");
++
+     err.clear();
+     if (segs.empty()) { err = "prefill: no prompt"; return false; }
+ #if defined(STRATA_GPU_METAL)
+@@ -11425,6 +11446,8 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
+ }
+ 
+ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
++    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Prefill::run_suffix_batch called\n");
++
+     err.clear();
+ #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+     (void) segs;
+@@ -13425,6 +13448,8 @@ void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, boo
+ }
+ 
+ bool Prefill::run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
++    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Prefill::run_cyclic called\n");
++
+     Cyc& cy = *cyc_;
+     const int S = (int) cy.paths.size();
+     if (cy.visits.empty() || S < 2 || cy.paths[0] != this) { err = "prefill: the cyclic layer split has no itinerary"; return false; }
+@@ -13599,6 +13624,7 @@ bool Prefill::reserve_uploads(int64_t T) {
+ }
+ 
+ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images) {
++    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Prefill::run called n=%lld\n", (long long) n);
+ #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
+ #endif
+@@ -13702,6 +13728,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
+         }
+         if (lm_prepare_chain(n, why, has_img) > 0) {
+             off_in_row = 0;
++            if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Prefill::run -> run_layer_major n=%lld\n", (long long) n);
+             bool ok = run_layer_major(tokens, n, pos0, err);
+             std::string drain_err;   // a layer split: the later stages' last super-chunk
+             if (!drain_pipeline(drain_err) && ok) {
+@@ -13750,6 +13777,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
+ }
+ 
+ bool Prefill::run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
++    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem Prefill::run_into_slot called n=%lld\n", (long long) n);
+     if (!impl_ || impl_->ss == nullptr) {
+         err = "prefill: run_into_slot before init";
+         return false;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 6aedc6f..69ec6bd 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -37,6 +37,7 @@
+ #include "strata/core/kpack_path.hpp"
+ #include "strata/core/volta_forever.hpp"
+ #include "strata/core/device_error_exit.hpp"
++#include "strata/kernels/memory_expert.hpp"   // MoEMem memory expert (CLI flags, MEM* commands)
+ #if defined(STRATA_USE_HIP) && defined(__linux__)
+ #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
+ #endif
+@@ -1534,6 +1535,11 @@ struct Options {
+     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
+     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
+     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
++    /// MoEMem memory expert (strata/kernels/memory_expert.hpp): a per-layer learned residual on the block input.
++    std::string memory_expert;               ///< --memory-expert FILE (off when empty)
++    std::string memory_layers = "20-35";     ///< --memory-layers A-B
++    int memory_rank = 64;                    ///< --memory-rank N
++    float memory_skip_threshold = 0.01f;     ///< --memory-skip-threshold F
+ #ifdef STRATA_WITH_LOOP
+     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
+     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
+@@ -1804,6 +1810,10 @@ void usage() {
+                  "  --peer-adapt-swaps N  peer cache swaps per adaptation step (default: --adapt-swaps)\n"
+                  "  --peer-prefill-rows N  prompt rows per layer the peer computes (default half of chunk x top-k;\n"
+                  "                       0 = the prompt path stays on the primary)\n"
++                 "  --memory-expert FILE  MoEMem per-layer memory expert safetensors file (default: off).\n"
++                 "  --memory-layers A-B  layers that carry a memory expert (default: 20-35)\n"
++                 "  --memory-rank N      low-rank width (default: 64)\n"
++                 "  --memory-skip-threshold F  skip the delta when gate < F (default: 0.01)\n"
+                  "  --expert-cache-per-layer  R4.2g: give each layer its OWN slots instead of letting the first\n"
+                  "                       position take all of them.  The default policy fills in arrival order\n"
+                  "                       from one shared counter, so 256 slots went to ~26 layers of position 0\n"
+@@ -4687,6 +4697,10 @@ int main(int argc, char** argv) {
+         else if (a == "--stop-eos") o.stop_eos = true;
+         else if (a == "--spec-split") o.spec_split = true;
+         else if (a == "--layer-split") o.layer_split = next("--layer-split");
++        else if (a == "--memory-expert") o.memory_expert = next("--memory-expert");
++        else if (a == "--memory-layers") o.memory_layers = next("--memory-layers");
++        else if (a == "--memory-rank") o.memory_rank = std::atoi(next("--memory-rank"));
++        else if (a == "--memory-skip-threshold") o.memory_skip_threshold = (float) std::atof(next("--memory-skip-threshold"));
+         else if (a == "--split-device") o.split_device = next("--split-device");
+         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
+         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
+@@ -6939,6 +6953,16 @@ int main(int argc, char** argv) {
+ #else
+     constexpr bool metal_window_slim = false;
+ #endif
++    if (!o.memory_expert.empty()) {
++        strata::kernels::memory_expert_set_skip_threshold(o.memory_skip_threshold);
++        std::string merr;
++        if (!strata::kernels::memory_expert_configure(o.memory_layers, o.memory_rank, (int) g.n_embd, o.memory_expert, merr)) {
++            std::fprintf(stderr, "strata generate: %s\n", merr.c_str());
++            return 1;
++        }
++        std::fprintf(stderr, "strata generate: memory expert: layers %s, rank %d, hidden %lld, file %s\n",
++                     o.memory_layers.c_str(), o.memory_rank, (long long) g.n_embd, o.memory_expert.c_str());
++    }
+     strata::core::NativeEmbed native_embed;
+     if (native_pack) {
+         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
+@@ -9323,6 +9347,18 @@ int main(int argc, char** argv) {
+         }
+     }
+ 
++    // ---- MoEMem memory expert: register the layers each device owns, then allocate/upload the weights.
++    if (strata::kernels::memory_expert_configured()) {
++        strata::kernels::memory_expert_register_device(0, 0, split_at.empty() ? g.n_layers : split_at[0]);
++        for (size_t i = 0; i < stages.size(); ++i)
++            strata::kernels::memory_expert_register_device(stages[i]->dev, stages[i]->lb, stages[i]->le);
++        std::string merr;
++        if (!strata::kernels::memory_expert_init_devices(merr)) {
++            std::fprintf(stderr, "strata generate: %s\n", merr.c_str());
++            return 1;
++        }
++    }
++
+     // ---- `--layer-split auto` with the trim asked: THE STAGES' WEIGHTS, NOW THAT THE SPLIT IS KNOWN.  Each later card
+     // loads the dense weights of the layers it runs and nothing else (before this they loaded in the loop above, a
+     // full copy per card: on the 4-way IQ3_S rig CUDA1 3650 expert slots, CUDA2 1241, CUDA3 533 and a 768-token prompt
+@@ -26519,6 +26555,15 @@ int main(int argc, char** argv) {
+                 std::fflush(stdout);
+                 continue;
+             }
++            if (line.rfind("MEM", 0) == 0) {   // MoEMem: MEMINFO / MEMLOAD / MEMCAPTURE / MEMFLUSH
++                std::string mresp;
++                if (strata::kernels::memory_expert_command(line, mresp, batch_on())) {
++                    std::printf("%s\n", mresp.c_str());
++                    std::fflush(stdout);
++                    continue;
++                }
++                // not built with memory-expert support (or not a memory command): fall through
++            }
+             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
+             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
+             if (!adapt_tick(true)) {
+@@ -30238,6 +30283,7 @@ int main(int argc, char** argv) {
+                 // the first run of a BGEN with co-reads: the waiting prompts are read in the same layer-major pass
+                 bool co_tried = false;
+                 auto co_run = [&](int64_t q, int64_t r, std::string& ce) -> bool {
++                    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem serve co_run q=%lld r=%lld\n", (long long) q, (long long) r);
+                     using PSeg = strata::prefill::Prefill::Seg;
+                     std::vector<PSeg> segs;
+                     PSeg lead;
+@@ -30267,6 +30313,7 @@ int main(int argc, char** argv) {
+                         return ok;
+                     };
+                     auto run_lead = [&]() {
++                        if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem serve run_lead\n");
+ #ifdef STRATA_WITH_LOOP
+                         if (req_la.loaded())
+                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+@@ -30444,6 +30491,7 @@ int main(int argc, char** argv) {
+                 };
+                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
+                 auto run = [&](int64_t q, int64_t r) -> bool {
++                    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem serve run lambda q=%lld r=%lld co=%zu planned=%d\n", (long long) q, (long long) r, co_set.size(), (int) planned);
+                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
+                     bool run_ok;
+@@ -30493,6 +30541,7 @@ int main(int argc, char** argv) {
+                 // what else is on the GPU).
+                 bool last_conc_green = false;
+                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
++                    if (std::getenv("STRATA_MOEMEM_DEBUG")) std::fprintf(stderr, "moemem serve run_conc q=%lld r=%lld conc1=%d piped=%d stages=%zu batch=%lld\n", (long long) q, (long long) r, (int) conc1, (int) piped, stages.size(), (long long) o.batch);
+                     last_conc_green = false;
+                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
+                         !req_imgs.empty() || kvg.on || slot_kv_elastic || slot_gdn_elastic || ss.shared_kv != nullptr ||

@@ -1,0 +1,193 @@
+"""Tests for digest prompt construction, parsing and the model call."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from moemem_trainer.digest import (
+    CATEGORIES,
+    build_digest_messages,
+    extract_json_object,
+    extract_message_content,
+    normalize_category,
+    normalize_digest,
+    normalize_item,
+    parse_digest_output,
+    run_digest,
+)
+from moemem_trainer.errors import DigestError
+
+from fakes import FakeRuntime, json_response
+
+
+def test_extract_json_object_handles_fences_and_prose() -> None:
+    plain = '{"items": [{"action": "add", "summary": "x"}], "notes": ""}'
+    assert extract_json_object(plain)["items"][0]["summary"] == "x"
+
+    fenced = "这是结果：\n```json\n" + plain + "\n```\n希望有帮助"
+    assert extract_json_object(fenced)["items"][0]["summary"] == "x"
+
+    prefixed = "好的，整理如下：" + plain + "（完）"
+    assert extract_json_object(prefixed)["items"][0]["summary"] == "x"
+
+    with pytest.raises(DigestError):
+        extract_json_object("")
+    with pytest.raises(DigestError):
+        extract_json_object("no json here")
+    with pytest.raises(DigestError):
+        extract_json_object("{broken json")
+
+
+def test_parse_digest_output_drops_invalid_and_normalizes() -> None:
+    text = """```json
+    {
+      "items": [
+        {"action": "add", "summary": "用户叫小明", "detail": "名字", "category": "人物关系", "queries": ["我叫什么", "我叫什么", "  ", "a", "b", "c", "d"], "confidence": 2},
+        {"action": "add", "summary": ""},
+        {"action": "update", "id": "m1", "summary": "新摘要", "category": "不存在", "sensitive": "true"},
+        {"action": "update", "summary": "缺 id"},
+        {"action": "discard", "id": "m2", "summary": "过时", "queries": ["x"]},
+        {"action": "discard"},
+        {"action": "add", "id": "should-be-null", "summary": "  "},
+        "not an object",
+        {"action": "bogus", "summary": "x"}
+      ],
+      "notes": "ok"
+    }
+    ```"""
+    result = parse_digest_output(text)
+    assert result["notes"] == "ok"
+    items = result["items"]
+    assert len(items) == 3
+
+    first = items[0]
+    assert first["action"] == "add"
+    assert first["id"] is None
+    assert first["category"] == "人物与关系"
+    assert first["queries"] == ["我叫什么", "a", "b", "c", "d"]
+    assert first["confidence"] == 1.0
+    assert first["sensitive"] is False
+
+    second = items[1]
+    assert second["action"] == "update"
+    assert second["id"] == "m1"
+    assert second["category"] == "待消化队列"
+    assert second["sensitive"] is True
+
+    third = items[2]
+    assert third["action"] == "discard"
+    assert third["id"] == "m2"
+    assert third["queries"] == []
+
+    # Unknown category aliases fall back to the pending bucket.
+    assert normalize_category("nonsense") == "待消化队列"
+    assert normalize_category("PREFERENCE") == "偏好与习惯"
+    assert set(CATEGORIES) == {
+        "人物与关系",
+        "偏好与习惯",
+        "长期背景与项目",
+        "待消化队列",
+    }
+
+
+def test_normalize_digest_requires_items_list() -> None:
+    with pytest.raises(DigestError):
+        normalize_digest({"notes": "x"})
+    with pytest.raises(DigestError):
+        normalize_digest([])
+    assert normalize_item({"action": "add", "summary": "s"})["summary"] == "s"
+
+
+def test_extract_message_content_variants() -> None:
+    assert (
+        extract_message_content({"choices": [{"message": {"content": " hi "}}]}) == " hi "
+    )
+    assert (
+        extract_message_content(
+            {"choices": [{"message": {"content": [{"type": "text", "text": "a"}, {"text": "b"}]}}]}
+        )
+        == "ab"
+    )
+    assert extract_message_content({"choices": [{"text": "legacy"}]}) == "legacy"
+    with pytest.raises(DigestError):
+        extract_message_content({"choices": []})
+    with pytest.raises(DigestError):
+        extract_message_content({"choices": [{"message": {"content": "  "}}]})
+
+
+def test_build_digest_messages_chinese_prompt() -> None:
+    messages = build_digest_messages(
+        [{"role": "user", "content": "我叫小明"}, {"role": "assistant", "content": "你好"}],
+        [{"id": "m1", "summary": "旧摘要", "detail": "旧细节", "category": "人物与关系", "status": "internalized", "history": []}],
+    )
+    assert [m["role"] for m in messages] == ["system", "user"]
+    system = messages[0]["content"]
+    for phrase in (
+        "JSON",
+        "sensitive",
+        "人物与关系",
+        "偏好与习惯",
+        "长期背景与项目",
+        "待消化队列",
+        "major_change",
+    ):
+        assert phrase in system
+    assert "m1" in system
+    assert "我叫小明" in messages[1]["content"]
+
+
+def test_run_digest_posts_expected_request() -> None:
+    captured: dict = {}
+
+    def handler(method, url, payload):
+        captured.update({"method": method, "url": url, "payload": payload})
+        return json_response(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '```json\n{"items":[{"action":"add","summary":"用户叫小明","category":"人物与关系","queries":["我叫什么"]}],"notes":""}\n```'
+                        }
+                    }
+                ]
+            },
+        )
+
+    rt = FakeRuntime(handler)
+    result = run_digest(
+        rt,
+        api_base="http://127.0.0.1:8081",
+        api_key="secret",
+        model="qwen-test",
+        turns=[{"role": "user", "content": "我叫小明"}],
+        existing_memories=[],
+    )
+    assert captured["method"] == "POST"
+    assert captured["url"] == "http://127.0.0.1:8081/v1/chat/completions"
+    payload = captured["payload"]
+    assert payload["model"] == "qwen-test"
+    assert payload["temperature"] == 0.2
+    assert payload["max_tokens"] == 2048
+    assert payload["stream"] is False
+    assert payload["messages"][0]["role"] == "system"
+    assert result["items"][0]["summary"] == "用户叫小明"
+    assert result["items"][0]["category"] == "人物与关系"
+
+
+def test_run_digest_errors() -> None:
+    rt = FakeRuntime(lambda m, u, p: json_response(500, {"error": "boom"}))
+    with pytest.raises(DigestError, match="HTTP 500"):
+        run_digest(
+            rt, api_base="http://x", api_key="", model="m", turns=[]
+        )
+
+    rt = FakeRuntime(
+        lambda m, u, p: json_response(
+            200, {"choices": [{"message": {"content": "not json at all"}}]}
+        )
+    )
+    with pytest.raises(DigestError, match="JSON"):
+        run_digest(rt, api_base="http://x", api_key="", model="m", turns=[])
