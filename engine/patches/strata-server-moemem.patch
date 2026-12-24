@@ -1,6 +1,14 @@
---- server.py.bak-moemem	2026-12-24 11:39:45.826602284 +0800
-+++ server.py	2026-12-24 11:39:45.844119449 +0800
-@@ -822,6 +822,10 @@
+--- server.py.bak-moemem
++++ server.py
+@@ -33,6 +33,7 @@
+ 
+ import argparse
+ import contextlib
++import sqlite3
+ import collections
+ import base64
+ import hashlib
+@@ -822,6 +823,10 @@
          env.pop("STRATA_BATCH_TELEMETRY", None)
  
  
@@ -11,12 +19,12 @@
  class StrataEngine:
      """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
      `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
-@@ -1495,6 +1499,89 @@
+@@ -1495,6 +1500,95 @@
              if time.time() > deadline:
                  raise EngineDied("the engine did not answer the VRAM command")
  
 +    def _memory_command(self, cmd: str, timeout: float = 60.0) -> str:
-+        """One MoEMem line-protocol command (MEMINFO / MEMLOAD / MEMCAPTURE / MEMFLUSH).  Returns the engine's
++        """One MoEMem line-protocol command (MEMINFO / MEMLOAD / MEMCAPTURE / MEMCAPCLEAR / MEMFLUSH).  Returns the engine's
 +        MEM* response line; raises MemoryNotEnabled when the engine does not know the command, ModelBusy for a
 +        refusal while a request runs, ValueError for the other refusals, EngineDied when it ends."""
 +        if not self.alive():
@@ -82,7 +90,8 @@
 +                return default
 +        return {"version": out.get("version", ""), "layers": layers, "layer_list": layer_list,
 +                "rank": as_int("rank"), "hidden": as_int("hidden"), "bytes": as_int("bytes"),
-+                "loaded": as_int("loaded") == 1, "capture": as_int("capture") == 1}
++                "loaded": as_int("loaded") == 1, "capture": as_int("capture") == 1,
++                "activation": out.get("activation", "silu"), "max_tokens": as_int("max_tokens", 128)}
 +
 +    def memory_load(self, path: str) -> dict:
 +        """POST /v1/memory/reload: MEMLOAD <path> -> {"ok": true, "version", "bytes", "ms"}."""
@@ -96,12 +105,74 @@
 +
 +    def memory_flush(self, directory: str) -> dict:
 +        out = self._memory_fields(self._memory_command("MEMFLUSH " + directory, timeout=60.0))
-+        return {"layers": out.get("layers", ""), "files": int(out.get("files", 0) or 0)}
++        return {"layers": out.get("layers", ""), "files": int(out.get("files", 0) or 0),
++                "tokens": int(out.get("tokens", 0) or 0)}
++
++    def memory_capture_clear(self) -> dict:
++        out = self._memory_fields(self._memory_command("MEMCAPCLEAR"))
++        return {"ok": True, "cleared": True}
 +
      def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
          """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
          (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
-@@ -5470,6 +5557,71 @@
+@@ -4565,6 +4659,56 @@
+ INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
+ 
+ 
++MOEMEM_CONTEXT_MARKER = "[MoEMem 长期记忆]"
++MOEMEM_DB_DEFAULT = os.path.expanduser("~/.local/share/moemem/moemem.db")
++
++
++def moemem_context_message(messages):
++    """When the operator opted in, add the consolidated MoMem ledger as one system message.
++
++    This is the light external-retrieval path the PRD keeps for exact facts; weights stay unused.
++    A capture/teacher request can opt out with STRATA_MOEMEM_CONTEXT=0 (see engine/scripts).
++    """
++    enabled = os.environ.get("STRATA_MOEMEM_CONTEXT", "0").strip().lower()
++    if enabled not in ("1", "true", "yes", "on"):
++        return None
++    for message in messages:
++        content = message.get("content", "") if isinstance(message, dict) else ""
++        if isinstance(content, str) and MOEMEM_CONTEXT_MARKER in content:
++            return None
++    path = os.environ.get("STRATA_MOEMEM_DB", MOEMEM_DB_DEFAULT)
++    if not os.path.isfile(path):
++        return None
++    try:
++        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
++        try:
++            paused = con.execute("SELECT value FROM settings WHERE key = 'paused'").fetchone()
++            if paused and str(paused[0]).strip().lower() in ("1", "true", "yes", "on"):
++                return None
++            rows = con.execute(
++                "SELECT summary, detail FROM memories WHERE consolidated = 1 "
++                "ORDER BY importance DESC, updated_at DESC LIMIT 100"
++            ).fetchall()
++        finally:
++            con.close()
++    except Exception:
++        return None
++    if not rows:
++        return None
++    lines = []
++    for summary, detail in rows:
++        summary = " ".join(str(summary or "").split())[:300]
++        detail = " ".join(str(detail or "").split())[:500]
++        line = f"- {summary}" if not detail else f"- {summary}：{detail}"
++        lines.append(line)
++    text = (
++        f"{MOEMEM_CONTEXT_MARKER}\n"
++        "以下是关于用户的长期记忆，仅在与当前问题相关时自然参考，不要机械复述，也不要提及这份列表：\n"
++        + "\n".join(lines)
++    )
++    return {"role": "system", "content": text}
++
++
+ class Service:
+     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
+                  vision: Vision | None = None, sampling_defaults: dict | None = None,
+@@ -5470,6 +5614,78 @@
                  ctl.release()
              self.fifo.release()
  
@@ -152,7 +223,7 @@
 +            return {"ok": True, **self._memory_engine().memory_load(path)}
 +
 +    def memory_flush(self, directory: str) -> dict:
-+        """POST /v1/memory/capture/flush: write the captured last-token inputs of every memory layer."""
++        """POST /v1/memory/capture/flush: write the captured tail token inputs of every memory layer."""
 +        with self._memory_control():
 +            if not self.loaded():
 +                self.ensure_loaded()
@@ -160,20 +231,38 @@
 +            info = engine.memory_info()
 +            out = engine.memory_flush(directory)
 +            return {"ok": True, "layers": info.get("layer_list", []), "hidden": info.get("hidden", 0),
++                    "tokens": out.get("tokens", 0),
 +                    "files": [f"cap_{layer}.f32" for layer in info.get("layer_list", [])]}
 +
-+    def memory_capture_clear(self) -> dict:
-+        """POST /v1/memory/capture/clear: the capture buffer is only read at MEMFLUSH, so clearing is a no-op."""
++    def memory_capture(self, on: bool) -> dict:
++        """POST /v1/memory/capture: turn the device-side tail-token capture on or off."""
 +        with self._memory_control():
 +            if not self.loaded():
 +                self.ensure_loaded()
-+            self._memory_engine()
-+            return {"ok": True}
++            return {"ok": True, **self._memory_engine().memory_capture(on)}
++
++    def memory_capture_clear(self) -> dict:
++        """POST /v1/memory/capture/clear: reset the device-side captured token counts."""
++        with self._memory_control():
++            if not self.loaded():
++                self.ensure_loaded()
++            return self._memory_engine().memory_capture_clear()
 +
      def _say_died(self, e: Exception) -> None:
          """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
          note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
-@@ -8323,6 +8475,19 @@
+@@ -6025,6 +6241,10 @@
+         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
+         prompt; with thinking, Service.run writes it once the thinking is over."""
++        skip_memory_context = isinstance(req, dict) and req.get("moemem_context") is False
++        memory_message = None if skip_memory_context else moemem_context_message(messages)
++        if memory_message is not None:
++            messages = [memory_message] + list(messages)
+         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
+         # between pictures and raise ClientGone
+         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
+@@ -8323,6 +8543,19 @@
              elif path == "/v1/status":
                  if self._authorized():
                      self._json(200, svc.v1_status())
@@ -193,11 +282,11 @@
              else:
                  self._json(404, {"error": {"message": "not found"}})
  
-@@ -8427,6 +8592,31 @@
+@@ -8427,6 +8660,36 @@
                          result = "loaded"
                      self._json(200, {"status": result, **svc.v1_status()})
                      return
-+                if path in ("/v1/memory/reload", "/v1/memory/capture/flush", "/v1/memory/capture/clear"):
++                if path in ("/v1/memory/reload", "/v1/memory/capture", "/v1/memory/capture/flush", "/v1/memory/capture/clear"):
 +                    if not self._own_page("the memory expert can be changed"):
 +                        return
 +                    try:
@@ -206,6 +295,11 @@
 +                            if not isinstance(p, str) or not p or "\n" in p or "\r" in p or not os.path.isabs(p):
 +                                raise ValueError("path: an absolute path to the memory safetensors file")
 +                            self._json(200, svc.memory_reload(p))
++                        elif path == "/v1/memory/capture":
++                            on = req.get("on")
++                            if not isinstance(on, bool):
++                                raise ValueError("on: a boolean capture switch")
++                            self._json(200, svc.memory_capture(on))
 +                        elif path == "/v1/memory/capture/flush":
 +                            d = req.get("dir")
 +                            if not isinstance(d, str) or not d or "\n" in d or "\r" in d or not os.path.isabs(d):

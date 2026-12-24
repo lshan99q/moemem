@@ -25,7 +25,7 @@ CATEGORIES: tuple[str, ...] = (
     "待消化队列",
 )
 DEFAULT_CATEGORY = "待消化队列"
-ACTIONS: tuple[str, ...] = ("add", "update", "discard")
+ACTIONS: tuple[str, ...] = ("add", "update", "reinforce", "consolidate", "discard")
 
 _CATEGORY_ALIASES: dict[str, str] = {
     "人物与关系": "人物与关系",
@@ -51,6 +51,10 @@ _CATEGORY_ALIASES: dict[str, str] = {
 
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*(.*?)```", re.DOTALL)
 MAX_QUERIES = 5
+MIN_ADD_QUERIES = 3
+MAX_ENTITIES = 32
+MAX_SOURCE_IDS = 64
+DEFAULT_IMPORTANCE = 3
 # The local Qwen4 model spends completion budget on hidden reasoning; with
 # max_tokens fixed at 2048 that truncated the digest JSON.  Turning reasoning
 # off leaves the whole budget for the answer.
@@ -111,6 +115,54 @@ def _normalize_queries(value: Any) -> list[str]:
     return out
 
 
+def _normalize_importance(value: Any) -> int:
+    """Clamp importance to the 1..5 range (default 3)."""
+
+    if isinstance(value, bool):
+        return DEFAULT_IMPORTANCE
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        return DEFAULT_IMPORTANCE
+    return max(1, min(5, number))
+
+
+def _normalize_entities(value: Any) -> list[str]:
+    """Return unique, trimmed entity labels (array input only)."""
+
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        text = _as_text(raw)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text[:120])
+        if len(out) >= MAX_ENTITIES:
+            break
+    return out
+
+
+def _normalize_source_ids(value: Any) -> list[str]:
+    """Return unique, non-empty source memory ids for consolidate."""
+
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        text = _as_text(raw)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= MAX_SOURCE_IDS:
+            break
+    return out
+
+
 def normalize_item(raw: Any) -> dict[str, Any] | None:
     """Validate/normalise one digest item; return ``None`` if invalid."""
 
@@ -123,6 +175,7 @@ def normalize_item(raw: Any) -> dict[str, Any] | None:
     item_id = _as_text(item_id_raw) if item_id_raw is not None else ""
     summary = _as_text(raw.get("summary"))
     detail = _as_text(raw.get("detail"))
+    source_ids = _normalize_source_ids(raw.get("source_ids"))
     if action == "add":
         item_id = ""
         if not summary:
@@ -130,14 +183,31 @@ def normalize_item(raw: Any) -> dict[str, Any] | None:
     elif action == "update":
         if not item_id or not summary:
             return None
+    elif action == "reinforce":
+        # Reinforce never rewrites the text; only the id matters.
+        if not item_id:
+            return None
+        summary = ""
+        detail = ""
+        source_ids = []
+    elif action == "consolidate":
+        item_id = ""
+        if not summary or not source_ids:
+            return None
     else:  # discard
         if not item_id:
             return None
         summary = summary or ""
+    if action != "consolidate":
+        # source_ids only has meaning for consolidate; ignore stray values.
+        source_ids = []
     category = normalize_category(raw.get("category"))
     queries = _normalize_queries(raw.get("queries"))
-    if action == "discard":
+    if action in ("discard", "reinforce"):
         queries = []
+    entities = _normalize_entities(raw.get("entities"))
+    if action in ("discard", "reinforce"):
+        entities = []
     confidence_raw = raw.get("confidence", 0.5)
     try:
         confidence = float(confidence_raw)
@@ -152,6 +222,9 @@ def normalize_item(raw: Any) -> dict[str, Any] | None:
         "category": category,
         "sensitive": _as_bool(raw.get("sensitive"), False),
         "major_change": _as_bool(raw.get("major_change"), False),
+        "importance": _normalize_importance(raw.get("importance")),
+        "entities": entities,
+        "source_ids": source_ids,
         "queries": queries,
         "confidence": confidence,
     }
@@ -300,6 +373,14 @@ def build_digest_messages(
                 "category": _as_text(mem.get("category")),
                 "status": _as_text(mem.get("status")),
                 "history": [_truncate(_as_text(h), 200) for h in history[-5:]],
+                "importance": _normalize_importance(mem.get("importance")),
+                "strength": mem.get("strength", 1.0),
+                "mentions": mem.get("mentions", 1),
+                "entities": _normalize_entities(mem.get("entities")),
+                "consolidated": _as_bool(mem.get("consolidated"), False),
+                "source_ids": _normalize_source_ids(
+                    mem.get("source_ids", mem.get("sourceIds"))
+                ),
             }
         )
     existing_json = json.dumps(existing, ensure_ascii=False, indent=2)
@@ -307,14 +388,17 @@ def build_digest_messages(
         {
             "items": [
                 {
-                    "action": "add | update | discard",
-                    "id": "更新/丢弃时的已有记忆 id，否则 null",
+                    "action": "add | update | reinforce | consolidate | discard",
+                    "id": "update/discard/reinforce 时的已有记忆 id，否则 null",
                     "summary": "一句话摘要",
                     "detail": "详细事实",
                     "category": "人物与关系 | 偏好与习惯 | 长期背景与项目 | 待消化队列",
                     "sensitive": False,
                     "major_change": False,
-                    "queries": ["用户可能提出的问题1", "问题2"],
+                    "importance": 3,
+                    "entities": ["关联实体1", "关联实体2"],
+                    "source_ids": [],
+                    "queries": ["用户可能提出的问题1", "问题2", "问题3"],
                     "confidence": 0.9,
                 }
             ],
@@ -323,15 +407,20 @@ def build_digest_messages(
         ensure_ascii=False,
         indent=2,
     )
-    system = f"""你是一个长期记忆整理助手。请阅读用户与助手的对话，结合已有记忆，按以下规则整理出需要新增、更新或丢弃的记忆条目。
+    system = f"""你是一个长期记忆整理助手，模拟海马体的睡眠整理。请阅读用户与助手的对话，结合已有记忆，按以下规则整理出需要新增、更新、强化、合并或丢弃的记忆条目。
 
 规则：
 1. 稳定身份、人际关系、长期偏好与习惯具有最高优先级，应保留并更新。
 2. 长期项目、持续进行的学习或工作背景按正常优先级保留。
 3. 临时闲聊、一次性寒暄、与用户无关的噪音应丢弃，不要为其创建记忆。
 4. 精确数字、时间戳、原文引用不要写入 summary（摘要），应放入 detail 作为外部备注，并把 sensitive 设为 true。
-5. 与已有记忆重复的信息应使用 action="update" 并给出已有记忆的 id；已有记忆过时或被否定时使用 action="discard" 并给出其 id；新信息使用 action="add"，id 为 null。
-6. 每条记忆给出 1-3 个用户可能提出的问题（queries），用于后续训练检索。
+5. 五种动作：
+   - add：新信息使用 action="add"，id 为 null。必须给出 importance（1..5 的整数：1=琐事，3=常规长期，5=核心身份/重大事实）、entities（关联实体标签数组）以及 3~5 条不同视角的用户可能提问（queries）。
+   - update：与已有记忆相关但有演变时使用 action="update" 并给出已有记忆 id；summary/detail 必须保留时间线脉络（例如“以前 A → 现在 B”），不要只写新状态。
+   - reinforce：新对话再次印证已有记忆、正文不变时使用 action="reinforce"，只回传已有记忆 id（无需 summary/detail），用于强化该记忆。
+   - consolidate：多条零碎旧记忆属于同一主题时使用 action="consolidate"，给出 source_ids（被合并的已有记忆 id 数组），summary/detail 写成抽象合并后的高层长期认知，不要堆积流水账；同样给出 importance、entities 与 3~5 条 queries。
+   - discard：已有记忆明确失效、错误或被否定时使用 action="discard" 并给出其 id。
+6. add/update/consolidate 均给出 3~5 条不同视角的 queries，用于后续训练检索。
 7. category 必须是以下四个值之一：人物与关系、偏好与习惯、长期背景与项目、待消化队列。
 8. 若信息导致身份、关系或长期偏好的根本改变，将 major_change 设为 true。
 9. 只输出一个 JSON 对象，不要输出任何解释文字或 Markdown 代码块。格式如下：
@@ -396,6 +485,7 @@ def run_digest(
         "max_tokens": 2048,
         "stream": False,
         "reasoning_effort": DIGEST_REASONING_EFFORT,
+        "moemem_context": False,
     }
     url = net.url_join(api_base, "/v1/chat/completions")
     try:

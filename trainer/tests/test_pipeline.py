@@ -128,9 +128,16 @@ def test_pipeline_train_mock(tmp_path) -> None:
     # 1 memory query (base + teacher) + 1 generic prompt (base only) = 3 flushes
     assert len(flush_calls) == 3
     chat_calls = rt.http_calls("/v1/chat/completions")
-    assert len(chat_calls) == 3
-    assert all(c[3]["max_tokens"] == 1 for c in chat_calls)
+    capture_chats = [c for c in chat_calls if c[3].get("max_tokens") == 1]
+    generate_chats = [c for c in chat_calls if c[3].get("max_tokens") == 64]
+    assert len(capture_chats) == 3
+    assert len(generate_chats) == 2
     assert all(c[3]["temperature"] == 0 for c in chat_calls)
+    assert all(c[3].get("reasoning_effort") == "off" for c in generate_chats)
+    # clear before teacher capture, base capture and generic capture.
+    assert len(rt.http_calls("/v1/memory/capture/clear")) == 3
+    toggle_calls = rt.http_calls("/v1/memory/capture")
+    assert [c[3] for c in toggle_calls] == [{"on": True}, {"on": False}]
     reload_calls = rt.http_calls("/v1/memory/reload")
     assert len(reload_calls) == 1
     assert reload_calls[0][1] == "POST"
@@ -151,9 +158,15 @@ def test_pipeline_train_mock(tmp_path) -> None:
     dataset_path = tmp_path / "state" / "capture" / "job-test" / "dataset.npz"
     assert dataset_path.exists()
     with np.load(dataset_path) as data:
-        assert data["base"].shape == (2, len(LAYERS), HIDDEN)
-        assert data["teacher"].shape == (2, len(LAYERS), HIDDEN)
-        assert data["kinds"].tolist() == ["memory", "generic"]
+        # memory: K_b=4, K_t=5, decode row dropped -> 3 aligned tokens;
+        # generic: K=3, decode row dropped -> 2 tokens.
+        assert data["base"].shape == (5, len(LAYERS), HIDDEN)
+        assert data["teacher"].shape == (5, len(LAYERS), HIDDEN)
+        assert data["kinds"].tolist() == ["memory"] * 3 + ["generic"] * 2
+        assert data["memory_ids"].tolist() == ["m0"] * 3 + [""] * 2
+        np.testing.assert_array_equal(
+            data["sample_weights"], np.ones(5, dtype=np.float32)
+        )
         assert data["base"].dtype == np.float32
 
     # Output weights + metadata.
@@ -163,9 +176,17 @@ def test_pipeline_train_mock(tmp_path) -> None:
     assert mf.rank == RANK
     assert mf.hidden == HIDDEN
     assert mf.base_model == "test-base"
+    assert mf.metadata["activation"] == "silu"
     assert mf.epoch == 2
     assert mf.metrics["epochs"] == 2
-    assert set(mf.metrics) >= {"loss", "memory_gate_mean", "generic_gate_mean", "epochs"}
+    assert set(mf.metrics) >= {
+        "loss",
+        "memory_gate_mean",
+        "generic_gate_mean",
+        "gate_separation",
+        "cosine_sim",
+        "epochs",
+    }
 
     result = read_result(tmp_path)
     assert result["ok"] is True
@@ -176,6 +197,7 @@ def test_pipeline_train_mock(tmp_path) -> None:
     assert result["bytes"] == output.stat().st_size
     assert result["layers"] == "0-3"
     assert result["rank"] == RANK
+    assert result["trained_memory_ids"] == ["m0"]
     assert result["reloaded"] is True
     assert result["metrics"]["epochs"] == 2
     assert "loss" in result["metrics"]
@@ -226,9 +248,13 @@ def test_pipeline_full_mode_mock(tmp_path) -> None:
     chat_calls = rt.http_calls("/v1/chat/completions")
     digest_calls = [c for c in chat_calls if c[3].get("max_tokens") == 2048]
     capture_calls = [c for c in chat_calls if c[3].get("max_tokens") == 1]
+    generate_calls = [c for c in chat_calls if c[3].get("max_tokens") == 64]
     assert len(digest_calls) == 1
     assert digest_calls[0][3]["temperature"] == 0.2
     assert len(capture_calls) == 3
+    assert len(generate_calls) == 2
+    assert result["train"]["trained_memory_ids"] == ["m0"]
+    assert result["trained_memory_ids"] == ["m0"]
     # Digest happens before Strata is stopped.
     first_script_index = next(i for i, c in enumerate(rt.calls) if c[0] == "script")
     first_digest_index = next(
@@ -316,6 +342,46 @@ def test_pipeline_capture_failure_restarts_strata(tmp_path) -> None:
         "/tmp/start.sh",
     ]
     assert scripts[-1][2] == NORMAL_ENV
+    # Capture is disabled even though the capture flow failed.
+    toggles = rt.http_calls("/v1/memory/capture")
+    assert [c[3] for c in toggles] == [{"on": True}, {"on": False}]
+
+
+def test_pipeline_enables_capture_for_normal_engine_start(tmp_path) -> None:
+    # Engine starts without STRATA_MOEMEM_CAPTURE (status.capture=false) and
+    # the trainer turns capture on through the runtime endpoint.
+    engine = FakeEngine(
+        layers=LAYERS,
+        rank=RANK,
+        hidden=HIDDEN,
+        memory_samples=1,
+        capture=False,
+    )
+    rt, cancel = make_runtime(tmp_path, engine)
+    job = make_job(tmp_path, mode="train", epochs=1)
+    code = Pipeline(job, runtime=rt, cancel_token=cancel, install_signals=False).run()
+    assert code == 0
+    assert read_result(tmp_path)["ok"] is True
+    toggles = rt.http_calls("/v1/memory/capture")
+    assert [c[3] for c in toggles] == [{"on": True}, {"on": False}]
+    assert engine.capture is False
+
+
+def test_pipeline_tolerates_missing_capture_toggle_endpoint(tmp_path) -> None:
+    engine = FakeEngine(layers=LAYERS, rank=RANK, hidden=HIDDEN, memory_samples=1)
+
+    def handler(method, url, payload):
+        if url.endswith("/v1/memory/capture"):
+            return json_response(404, {"error": "not found"})
+        return engine(method, url, payload)
+
+    rt = FakeRuntime(handler)
+    cancel = Cancellation(tmp_path / "job.cancel", install_signals=False)
+    job = make_job(tmp_path, mode="train", epochs=1)
+    code = Pipeline(job, runtime=rt, cancel_token=cancel, install_signals=False).run()
+    assert code == 0
+    toggles = rt.http_calls("/v1/memory/capture")
+    assert [c[3] for c in toggles] == [{"on": True}, {"on": False}]
 
 
 def test_pipeline_cancel_during_training(tmp_path, monkeypatch) -> None:
@@ -431,12 +497,68 @@ def test_pipeline_missing_memories_is_error(tmp_path) -> None:
     assert rt.script_calls() == []
 
 
-def test_pipeline_pending_memory_skipped(tmp_path) -> None:
-    engine = FakeEngine(layers=LAYERS, rank=RANK, hidden=HIDDEN, memory_samples=1)
+def test_pipeline_uses_passed_memories_including_pending(tmp_path) -> None:
+    engine = FakeEngine(layers=LAYERS, rank=RANK, hidden=HIDDEN, memory_samples=2)
     rt, cancel = make_runtime(tmp_path, engine)
     job = make_job(tmp_path, mode="train", epochs=1, memories=2)
     job["train"]["memories"][0]["status"] = "pending"
     code = Pipeline(job, runtime=rt, cancel_token=cancel, install_signals=False).run()
     assert code == 0
-    # Only one memory trained → 2 memory flushes + 1 generic = 3 flushes.
-    assert len(rt.http_calls("/v1/memory/capture/flush")) == 3
+    # Plugin-side selection is authoritative: both memories are trained.
+    # 2 memories * 2 flushes + 1 generic = 5 flushes.
+    assert len(rt.http_calls("/v1/memory/capture/flush")) == 5
+    result = read_result(tmp_path)
+    assert result["trained_memory_ids"] == ["m0", "m1"]
+
+
+def test_pipeline_pinned_memory_sample_weight(tmp_path) -> None:
+    engine = FakeEngine(layers=LAYERS, rank=RANK, hidden=HIDDEN, memory_samples=1)
+    rt, cancel = make_runtime(tmp_path, engine)
+    job = make_job(tmp_path, mode="train", epochs=1)
+    job["train"]["memories"][0]["pinned"] = True
+    job["train"]["memories"][0]["sample_weight"] = 1.5
+    code = Pipeline(job, runtime=rt, cancel_token=cancel, install_signals=False).run()
+    assert code == 0
+    dataset_path = tmp_path / "state" / "capture" / "job-test" / "dataset.npz"
+    with np.load(dataset_path) as data:
+        np.testing.assert_array_equal(
+            data["sample_weights"],
+            np.asarray([1.5] * 3 + [1.0] * 2, dtype=np.float32),
+        )
+
+
+def test_pipeline_skips_empty_teacher_answers(tmp_path) -> None:
+    engine = FakeEngine(
+        layers=LAYERS,
+        rank=RANK,
+        hidden=HIDDEN,
+        answer_content="",
+    )
+    rt, cancel = make_runtime(tmp_path, engine)
+    job = make_job(tmp_path, mode="train", epochs=1)
+    code = Pipeline(job, runtime=rt, cancel_token=cancel, install_signals=False).run()
+    assert code == 1
+    result = read_result(tmp_path)
+    assert result["ok"] is False
+    assert "no usable capture samples" in result["error"] or "no memory answers" in result["error"]
+    # No capture chat / flush should happen for skipped answers.
+    assert rt.http_calls("/v1/memory/capture/flush") == []
+    assert rt.http_calls("/v1/memory/reload") == []
+
+
+def test_pipeline_tolerates_empty_cache_capture(tmp_path) -> None:
+    engine = FakeEngine(
+        layers=LAYERS,
+        rank=RANK,
+        hidden=HIDDEN,
+        empty_capture=True,
+    )
+    rt, cancel = make_runtime(tmp_path, engine)
+    job = make_job(tmp_path, mode="train", epochs=1)
+    code = Pipeline(job, runtime=rt, cancel_token=cancel, install_signals=False).run()
+    assert code == 1
+    result = read_result(tmp_path)
+    assert result["ok"] is False
+    assert "no usable capture samples" in result["error"]
+    # The pipeline still restored Strata after the capture failure.
+    assert rt.script_calls()[-1][2] == NORMAL_ENV

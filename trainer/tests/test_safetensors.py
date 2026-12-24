@@ -75,6 +75,7 @@ def test_safetensors_roundtrip_metadata_and_dtypes(tmp_path) -> None:
 
     loaded, meta = load_safetensors(path)
     assert meta == metadata
+    assert meta["activation"] == "silu"
     assert set(loaded) == set(tensors)
     for name, arr in tensors.items():
         assert loaded[name].dtype == arr.dtype
@@ -99,6 +100,7 @@ def test_safetensors_roundtrip_metadata_and_dtypes(tmp_path) -> None:
     assert mf.version == "v1"
     assert mf.base_model == "base"
     assert mf.epoch == 7
+    assert mf.activation == "silu"
     assert mf.metrics == {"loss": 0.5}
     assert set(mf.layer_arrays()[3]) == {"up", "down", "gate_w", "gate_b"}
 

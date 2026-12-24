@@ -2,7 +2,7 @@
 
 为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 提供长期记忆的本地插件包（bundle）：自动采集对话、由 trainer 提炼/合并记忆、训练记忆权重并在本地引擎（dflash2）中加载，同时提供一个 Web 面板用于查看和整理记忆。
 
-> 本包只在 `/home/lshan/moemem/plugin` 内构建与本地测试，**尚未安装到 DSH profile**。安装步骤见下文。
+> 本包已在本地 DSH web profile 安装并通过 `/api/moemem/*` 联调；安装步骤见下文。
 
 ## 功能
 
@@ -172,7 +172,7 @@ plugin/
 
 ```bash
 cd /home/lshan/moemem/plugin
-node --test          # 41 tests, 全部通过
+node --test          # 53 tests, 全部通过
 node --check src/client.js
 node -e "JSON.parse(require('fs').readFileSync('package.json'))"
 ```
@@ -186,7 +186,9 @@ node -e "JSON.parse(require('fs').readFileSync('package.json'))"
 - 已与真实 trainer / dflash2 引擎完成接口联调：`moemem_trainer.pipeline` 的 digest（真实模型，2 轮→3 条记忆）与
   train（capture→CPU 训练→重启→reload，`reloaded:true`，108.9s）均成功；引擎 `/v1/memory/status` 与
   `/v1/memory/reload`（117ms）可用。
-- **未安装到 DSH web profile、未重启 GUI、未在真实 GUI 中点击验证面板**；插件测试使用假 trainer 与离线引擎地址。
+- 已安装到 DSH web profile（`dsh-moemem` bundle）并通过面板 API 联调；真实浏览器点击交互以实际页面为准。
+- 注意：生产召回依赖 `server.py` 的 `STRATA_MOEMEM_CONTEXT=1` 外部记忆注入（见仓库 README / engine/README.md），
+  插件账本中的 `consolidated=1` 记忆会被注入；权重专家为实验通道，当前加载零权重。
 
 ## 安全
 

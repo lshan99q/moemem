@@ -10,6 +10,13 @@ window.__ModuleLoader__.load({
     const CATEGORIES = ['人物与关系', '偏好与习惯', '长期背景与项目', '待消化队列'];
     const WRITE_MODES = ['auto', 'mixed', 'confirm'];
     const SCHEDULED_MODES = ['off', '1h', '6h', '12h', 'daily'];
+    const SLEEP_PHASE_KEYS = {
+      digest: 'phase.digest',
+      capture: 'phase.capture',
+      train: 'phase.train',
+      restart: 'phase.restart',
+      reload: 'phase.restart',
+    };
 
     const ZH = {
       'app.title': 'MoEMem 记忆',
@@ -18,6 +25,11 @@ window.__ModuleLoader__.load({
       'state.ready': '就绪',
       'state.digesting': '整理中',
       'state.training': '训练中',
+      'state.sleeping': '睡眠整理记忆中...',
+      'phase.digest': '消化',
+      'phase.capture': '采集',
+      'phase.train': '训练',
+      'phase.restart': '唤醒',
       'state.paused': '已暂停',
       'state.error': '异常',
       'state.loading': '加载中',
@@ -74,6 +86,11 @@ window.__ModuleLoader__.load({
       'ledger.status.internalized': '已内化',
       'ledger.status.pending': '待内化',
       'ledger.status.pinned': '已固定',
+      'ledger.status.archived': '已归档',
+      'ledger.consolidated': '已入脑',
+      'ledger.hippocampus': '海马体暂存',
+      'ledger.strength': '强度 {value}',
+      'ledger.mentions': '提及 ×{count}',
       'ledger.firstSeen': '首次出现 {date}',
       'ledger.confirmations': '确认 {count} 次',
       'ledger.queries': '查询 {count} 条',
@@ -156,6 +173,11 @@ window.__ModuleLoader__.load({
       'state.ready': 'Ready',
       'state.digesting': 'Digesting',
       'state.training': 'Training',
+      'state.sleeping': 'Sleep consolidating...',
+      'phase.digest': 'Digest',
+      'phase.capture': 'Capture',
+      'phase.train': 'Train',
+      'phase.restart': 'Wake',
       'state.paused': 'Paused',
       'state.error': 'Error',
       'state.loading': 'Loading',
@@ -212,6 +234,11 @@ window.__ModuleLoader__.load({
       'ledger.status.internalized': 'Internalized',
       'ledger.status.pending': 'Pending',
       'ledger.status.pinned': 'Pinned',
+      'ledger.status.archived': 'Archived',
+      'ledger.consolidated': 'Consolidated',
+      'ledger.hippocampus': 'Hippocampus buffer',
+      'ledger.strength': 'Strength {value}',
+      'ledger.mentions': 'Mentions ×{count}',
       'ledger.firstSeen': 'First seen {date}',
       'ledger.confirmations': 'Confirmed {count} times',
       'ledger.queries': '{count} queries',
@@ -330,6 +357,12 @@ window.__ModuleLoader__.load({
 .moemem-status-internalized{background:rgba(34,197,94,.14);color:#15803d}
 .moemem-status-pending{background:rgba(245,158,11,.16);color:#b45309}
 .moemem-status-pinned{background:rgba(37,99,235,.14);color:#1d4ed8}
+.moemem-status-consolidated{background:rgba(34,197,94,.14);color:#15803d}
+.moemem-status-hippocampus{background:rgba(127,127,127,.14);color:var(--dsw-alias-label-secondary,#666)}
+.moemem-status-archived{background:rgba(127,127,127,.14);color:#666}
+.moemem-strength-wrap{display:inline-flex;align-items:center;gap:4px}
+.moemem-strength{display:inline-block;width:56px;height:6px;border-radius:999px;background:var(--dsw-alias-fill-tsp-secondary,rgba(127,127,127,.15));overflow:hidden}
+.moemem-strength-bar{display:block;height:100%;background:linear-gradient(90deg,#60a5fa,#2563eb)}
 .moemem-section-title{font-size:13px;font-weight:600;margin:0}
 .moemem-section{display:flex;flex-direction:column;gap:10px}
 .moemem-progress{height:6px;border-radius:999px;background:var(--dsw-alias-fill-tsp-secondary,rgba(127,127,127,.15));overflow:hidden}
@@ -432,6 +465,13 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function sleepLabel(t, status) {
+      const job = (status && status.job) || {};
+      const phase = job.phase || (status && status.sleepPhase) || '';
+      const key = SLEEP_PHASE_KEYS[phase];
+      return t('state.sleeping') + (key ? ' · ' + t(key) : '');
+    }
+
     function categoryLabel(t, category) {
       if (category === '人物与关系') return t('ledger.tab.people');
       if (category === '偏好与习惯') return t('ledger.tab.preferences');
@@ -453,9 +493,15 @@ window.__ModuleLoader__.load({
     function MemoryCard(props) {
       const { t, memory: m, busy } = props;
       const stored = m.storedStatus || m.status || 'internalized';
+      const archived = stored === 'archived' || stored === 'superseded';
       const isPending = stored === 'pending';
-      const badgeKey = m.pinned ? 'pinned' : (isPending ? 'pending' : 'internalized');
+      const badgeKey = archived ? 'archived' : (m.pinned ? 'pinned' : (isPending ? 'pending' : 'internalized'));
       const badgeLabel = t('ledger.status.' + badgeKey);
+      const strengthValue = Math.max(0, Math.min(5, Number(m.strength ?? 0)));
+      const strengthPercent = Math.round((strengthValue / 5) * 100);
+      const consolidationBadge = (archived || isPending) ? null : h('span', {
+        className: 'moemem-status-badge ' + (m.consolidated ? 'moemem-status-consolidated' : 'moemem-status-hippocampus'),
+      }, m.consolidated ? t('ledger.consolidated') : t('ledger.hippocampus'));
 
       if (props.editing && props.draft) {
         const categories = CATEGORIES.filter((c) => c !== '待消化队列');
@@ -483,6 +529,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'moemem-row moemem-between' },
           h('div', { className: 'moemem-row' },
             h('span', { className: 'moemem-status-badge moemem-status-' + badgeKey }, badgeLabel),
+            consolidationBadge,
             m.sensitive ? h('span', { className: 'moemem-status-badge moemem-status-pending' }, t('ledger.sensitive')) : null,
             h('span', { className: 'moemem-muted' }, categoryLabel(t, m.category))
           ),
@@ -500,6 +547,11 @@ window.__ModuleLoader__.load({
         h('div', { className: 'moemem-row' },
           h('span', { className: 'moemem-muted' }, t('ledger.firstSeen', { date: formatTime(m.createdAt) })),
           h('span', { className: 'moemem-muted' }, t('ledger.confirmations', { count: m.confirmations ?? 0 })),
+          h('span', { className: 'moemem-muted moemem-strength-wrap', title: t('ledger.strength', { value: strengthValue.toFixed(1) }) },
+            h('span', { className: 'moemem-strength' }, h('span', { className: 'moemem-strength-bar', style: { width: strengthPercent + '%' } })),
+            h('span', null, t('ledger.strength', { value: strengthValue.toFixed(1) }))
+          ),
+          h('span', { className: 'moemem-muted' }, t('ledger.mentions', { count: m.mentions ?? 1 })),
           m.queries && m.queries.length ? h('span', { className: 'moemem-muted' }, t('ledger.queries', { count: m.queries.length })) : null
         ),
         isPending ? h('div', { className: 'moemem-muted' }, t('ledger.pendingHint')) : null,
@@ -765,8 +817,8 @@ window.__ModuleLoader__.load({
       };
 
       const state = status ? status.state : (loading ? 'loading' : 'unknown');
-      const stateLabel = t('state.' + state);
       const job = (status && status.job) || {};
+      const stateLabel = (status && job.active) ? sleepLabel(t, status) : t('state.' + state);
       const engine = (status && status.engine) || {};
       const ledgerCounts = (status && status.ledger) || {};
       const pendingTurns = (status && status.pendingTurns) || 0;
@@ -864,6 +916,7 @@ window.__ModuleLoader__.load({
           jobRow = h('div', { className: 'moemem-section' },
             h('div', { className: 'moemem-row moemem-between' },
               h('span', { className: 'moemem-muted' }, t('job.title') + (job.phase ? ' · ' + job.phase : '')),
+              h('span', { className: 'moemem-muted' }, sleepLabel(t, status)),
               h('button', {
                 className: 'moemem-btn moemem-btn-danger',
                 disabled: busy === 'cancel',
@@ -1172,7 +1225,9 @@ window.__ModuleLoader__.load({
       }, [open, refresh]);
 
       const state = status ? (status.enabled === false ? 'paused' : status.state) : (error ? 'error' : 'paused');
-      const titleState = status ? t('state.' + (status.state || 'unknown')) : (error ? t('state.error') : t('state.loading'));
+      const sleeping = Boolean(status && status.job && status.job.active);
+      const titleState = sleeping ? sleepLabel(t, status)
+        : (status ? t('state.' + (status.state || 'unknown')) : (error ? t('state.error') : t('state.loading')));
 
       return h(React.Fragment, null,
         h('style', null, CSS),
@@ -1184,7 +1239,7 @@ window.__ModuleLoader__.load({
           title: t('app.title') + ' · ' + titleState,
         },
           h('span', { className: 'moemem-dot', style: { background: dotColor(state) }, 'aria-hidden': true }),
-          h('span', null, 'MoEMem'),
+          h('span', null, sleeping ? t('state.sleeping') : 'MoEMem'),
           h('span', { className: 'moemem-badge' }, versionLabel(status && status.version))
         ),
         open ? h(Panel, {

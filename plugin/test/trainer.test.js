@@ -117,7 +117,7 @@ test('buildJob: digest turns, trainable memories with queries, generic ratio, ve
     assert.equal(job.engine.memory_rank, 64);
     assert.equal(job.engine.base_model, config.model);
     assert.equal(job.settings.generic_ratio, 0.2);
-    assert.equal(job.settings.epochs, 60);
+    assert.equal(job.settings.epochs, 80);
 
     assert.deepEqual(job.digest.turns.map((t) => t.content), ['我喜欢猫', '记住了']);
     assert.equal(job.digest.existing_memories.length, 3);

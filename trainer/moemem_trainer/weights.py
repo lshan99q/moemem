@@ -362,6 +362,7 @@ class MemoryFile:
     version: str
     base_model: str
     created: str
+    activation: str = "silu"
     epoch: int | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
 
@@ -462,6 +463,9 @@ def validate_memory_file(
         version=meta["version"],
         base_model=meta["base_model"],
         created=meta["created"],
+        # v1 files predate the activation metadata; the v2 model treats them
+        # as SiLU weights so old checkpoints remain loadable.
+        activation=str(meta.get("activation") or "silu"),
         epoch=epoch,
         metrics=metrics,
     )
@@ -498,6 +502,7 @@ def memory_metadata(
         "hidden": str(int(hidden)),
         "base_model": str(base_model),
         "created": str(created),
+        "activation": "silu",
     }
     if epoch is not None:
         meta["epoch"] = str(int(epoch))

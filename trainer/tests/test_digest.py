@@ -119,6 +119,125 @@ def test_normalize_digest_requires_items_list() -> None:
     assert normalize_item({"action": "add", "summary": "s"})["summary"] == "s"
 
 
+def test_parse_digest_output_supports_five_v2_actions() -> None:
+    payload = {
+        "items": [
+            {
+                "action": "add",
+                "summary": "用户养了一只叫橘子的猫",
+                "detail": "宠物名",
+                "category": "人物与关系",
+                "importance": 5,
+                "entities": ["橘子", "宠物", "橘子", "  "],
+                "queries": ["我家的猫叫什么", "宠物名字", "猫叫什么"],
+            },
+            {"action": "add", "summary": "缺省字段", "importance": 99, "entities": "not-a-list"},
+            {
+                "action": "update",
+                "id": "m1",
+                "summary": "以前住北京 → 现在住上海",
+                "importance": 4,
+                "entities": ["城市"],
+            },
+            {
+                "action": "reinforce",
+                "id": "m2",
+                "summary": "正文不应被采用",
+                "detail": "x",
+                "queries": ["q"],
+                "entities": ["e"],
+            },
+            {"action": "reinforce"},
+            {
+                "action": "consolidate",
+                "summary": "用户长期养猫",
+                "detail": "合并后的抽象认知",
+                "source_ids": ["m1", "m2", "m1", ""],
+                "importance": 4,
+                "entities": ["宠物"],
+                "queries": ["我养宠物吗", "宠物", "猫"],
+            },
+            {"action": "consolidate", "summary": "没有来源"},
+            {"action": "discard", "id": "m3", "summary": "已失效"},
+        ],
+        "notes": "v2",
+    }
+    result = normalize_digest(payload)
+    assert result["notes"] == "v2"
+    items = result["items"]
+    assert [item["action"] for item in items] == [
+        "add",
+        "add",
+        "update",
+        "reinforce",
+        "consolidate",
+        "discard",
+    ]
+
+    first = items[0]
+    assert first["importance"] == 5
+    assert first["entities"] == ["橘子", "宠物"]
+    assert first["queries"] == ["我家的猫叫什么", "宠物名字", "猫叫什么"]
+    assert first["source_ids"] == []
+
+    second = items[1]
+    assert second["importance"] == 5  # out-of-range values are clamped
+    assert second["entities"] == []
+
+    update = items[2]
+    assert update["id"] == "m1"
+    assert "以前住北京 → 现在住上海" in update["summary"]
+    assert update["importance"] == 4
+
+    reinforce = items[3]
+    assert reinforce["id"] == "m2"
+    assert reinforce["summary"] == ""
+    assert reinforce["detail"] == ""
+    assert reinforce["queries"] == []
+    assert reinforce["entities"] == []
+    assert reinforce["source_ids"] == []
+
+    consolidate = items[4]
+    assert consolidate["id"] is None
+    assert consolidate["source_ids"] == ["m1", "m2"]
+    assert consolidate["importance"] == 4
+    assert consolidate["queries"] == ["我养宠物吗", "宠物", "猫"]
+
+    assert items[5]["id"] == "m3"
+    assert items[5]["queries"] == []
+
+
+def test_digest_prompt_documents_v2_actions_and_fields() -> None:
+    messages = build_digest_messages(
+        [{"role": "user", "content": "我搬家了"}],
+        [
+            {
+                "id": "m1",
+                "summary": "用户住北京",
+                "detail": "",
+                "category": "长期背景与项目",
+                "status": "internalized",
+                "importance": 4,
+                "strength": 2.5,
+                "mentions": 3,
+                "entities": ["城市"],
+                "consolidated": True,
+                "source_ids": ["m0"],
+            }
+        ],
+    )
+    system = messages[0]["content"]
+    for action in ("add", "update", "reinforce", "consolidate", "discard"):
+        assert action in system
+    for field in ("importance", "entities", "source_ids", "3~5"):
+        assert field in system
+    assert "以前" in system and "现在" in system
+    # Existing memory carries the v2 metadata into the digest prompt.
+    for field in ("importance", "strength", "mentions", "entities", "consolidated", "source_ids"):
+        assert f'"{field}"' in system
+    assert "2.5" in system and '"城市"' in system
+
+
 def test_extract_message_content_variants() -> None:
     assert (
         extract_message_content({"choices": [{"message": {"content": " hi "}}]}) == " hi "

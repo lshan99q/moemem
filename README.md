@@ -11,6 +11,22 @@
 
 接口契约见 [`docs/CONTRACT.md`](docs/CONTRACT.md)。
 
+v2 升级规格与验收记录见 [`docs/V2_UPGRADE_SPEC.md`](docs/V2_UPGRADE_SPEC.md)。
+
+## 记忆召回路径（当前生产配置）
+
+2026-12-25 的真机对比实验表明：低秩 SiLU 记忆专家即使做了 teacher-forcing 多 token 对齐，
+在**未见的改写 query** 上仍无法稳定泛化（训练集可见 query 可拟合，但 held-out 改写与通用题
+门控均会失败）。按 PRD §4「精确事实走外部轻量检索」的边界，当前生产配置采用：
+
+- 引擎专家仍保留、可热加载/可训练，但加载 `zero-prod-0.1` 零权重，避免不成熟的权重污染输出；
+- `serve/server.py` 在 `Service.prepare` 中把 MoMem SQLite 里 `consolidated=1` 的记忆摘要/详情
+  合并为一条 system 消息（开关 `STRATA_MOEMEM_CONTEXT=1`），因此裸请求也能正确回答用户事实；
+- 训练/采集/digest 请求用 `"moemem_context": false` 显式跳过注入，避免污染 teacher/base 对齐；
+- 暂停（`settings.paused=true`）时自动不再注入。
+
+相关补丁在 `engine/patches/strata-server-moemem.patch`，测试/实验脚本与数据留在本机 `/tmp`。
+
 ## 目录
 
 ```
@@ -60,7 +76,7 @@ curl -s http://127.0.0.1:8081/v1/memory/status
 
 ```bash
 cd /home/lshan/moemem/trainer
-python3 -m pytest -q          # 44 tests
+python3 -m pytest -q          # 64 tests
 PYTHONPATH=/home/lshan/moemem/trainer python3 -m moemem_trainer.pipeline --job /path/job.json
 ```
 
@@ -71,7 +87,7 @@ Job JSON 见 `docs/CONTRACT.md` §3.1；模式 `digest` / `train` / `full`。训
 
 ```bash
 cd /home/lshan/moemem/plugin
-node --test                   # 41 tests
+node --test                   # 53 tests
 ```
 
 安装到 web profile（二选一）：
@@ -87,16 +103,18 @@ node --test                   # 41 tests
 安装后刷新 DSH Web GUI，输入框 dock 会出现记忆状态图标，点击打开面板。HTTP API 位于
 `/api/moemem/*`（仅 owner 会话 + 同源）。详见 `plugin/README.md`。
 
-## 实测记录（2026-12-24）
+## 实测记录（2026-12-24/25）
 
-- `plugin`：`node --test` 41 pass / 0 fail。
-- `trainer`：`python3 -m pytest -q` 44 passed。
-- 引擎：`ninja strata` 构建成功；hook 在 serve 路径被调用（日志每层一行）；`capture` 输出 16 个非零
-  `cap_*.f32`（`cap_20` max abs 5.2468 / norm 24.69）；`/v1/memory/reload` 引擎侧 108ms、端到端 137ms。
-- digest：真实模型调用成功，2 轮对话产出 3 条记忆（姓名/宠物/口味）。
-- train：真实训练 job 跑通 capture→train→重启→reload（`reloaded:true`，108.9s；CPU 训练，CUDA 因 PyTorch
-  无 sm_70 kernel 回退）；5 epoch 后 `loss=1.1087`、`memory_gate_mean=0.0072`、`generic_gate_mean=0.0069`
-  （通用门控 <0.05）。结果文件：`/tmp/moemem-job/train.result.json`（验证用临时目录）。
+- `plugin`：`node --test` 53 tests，全通过。
+- `trainer`：`python3 -m pytest -q` 64 passed。
+- 引擎：`ninja strata` 构建成功（sm_70）；`verify`/`prefill`/`decode` 三条路径均挂接 memory expert；
+  `MEMCAPTURE`/`MEMCAPCLEAR` 可用；`/v1/memory/reload` 引擎侧约 108ms。
+- 当前生产配置：引擎加载 `zero-prod-0.1`（20–35 层 rank 64 零权重）；server 开启
+  `STRATA_MOEMEM_CONTEXT=1`。裸请求 `我一般几点起床跑步？` 回答「6:30 / 5 公里」，耗时约 0.76s；
+  通用请求（讲笑话）正常，无记忆串味。
+- 训练/实验：完整采集 12 条记忆 × 14 条 query 共 168 条 teacher/base 样本（`/tmp/fixed_exp.npz`）；
+  离线线性拟合可见 query 训练 cos≈1.0、held-out cos≈0.79，但真机生成仍不能可靠泛化，因此生产按
+  上述外部检索路径交付（详见引擎/训练器 README 的「限制」）。
 
 ## 安全
 
@@ -111,8 +129,10 @@ node --test                   # 41 tests
 - 热加载：108ms（目标 <500ms）；权重在 host 转为 FP32 后复制到对应 device。
 - 训练：本机 V100（sm_70）在 CUDA 13 PyTorch 下无 kernel，自动/手动回退 CPU；CPU 训练小样本可行。
 - 通用样本 gate：训练损失含通用问题约束（见 trainer `train.py`），避免记忆专家污染通用能力。
-- 已知边界：`MEMCAPTURE` 无 HTTP 开关，只能启动时用环境变量开启；`/v1/memory/capture/clear` 为空操作
-  （缓冲仅在 `MEMFLUSH` 读取）。
+- 权重专家限制：当前 head/低秩 SiLU 适配器对未见改写 query 泛化不足；生产召回依赖
+  `STRATA_MOEMEM_CONTEXT=1` 的外部检索注入，权重专家作为实验/热切换通道保留。
+- 训练完成会自动 `POST /v1/memory/reload` 加载新权重；生产使用外部检索时建议保留零权重，
+  或训练后确认门控/召回指标再保留新权重。
 
 ## 卸载
 

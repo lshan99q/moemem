@@ -7,19 +7,21 @@ Training data is a :class:`Dataset` of captured layer inputs:
   the same as ``base`` (generic samples)
 * ``kinds``   - ``"memory"`` or ``"generic"`` per sample
 * ``memory_ids`` - owning memory id (``""`` for generic samples)
+* ``sample_weights`` - optional per-token loss weights (pinned 1.5, normal 1.0)
 
-The loss implemented here is exactly the contract loss:
+Training follows the v2 two-phase schedule:
 
-* memory: ``MSE(x_b + delta, x_t) / (mean((x_t - x_b)^2) + 1e-6)
-  + 0.05 * BCE(gate, 0.5)``
-* generic: ``generic_ratio * MSE(delta, 0) + 0.2 * BCE(gate, 0.0)``
+* Phase 1 (gate warm-up, first 15% of epochs, at least 8 epochs, capped for
+  tiny runs): ``up``/``down`` are frozen and only the gate separation loss is
+  optimised: ``0.4 * BCE(g_mem, 0.85) + 0.8 * BCE(g_gen, 0.0)``.
+* Phase 2 (joint fitting): memory loss is normalised MSE + cosine direction
+  alignment + gate maintenance; generic loss suppresses both delta and gate;
+  the first third of mounted layers get a light residual damping term.
 
-Note on initialisation: :class:`~moemem_trainer.model.MemoryExpert` defaults to
-zero-initialised ``up``/``down`` (as required by the weight format), but a
-zero ``up`` *and* zero ``down`` has a vanishing gradient for both factors.  For
-training we therefore use a small random init for ``up``/``down`` (allowed by
-the contract: "up/down 零初始化（或小随机）") while keeping ``gate_w = 0`` and
-``gate_b = -5.0``.
+Note on initialisation: :class:`~moemem_trainer.model.MemoryExpert` initialises
+``up`` with ``std = 1 / sqrt(hidden)``, ``down`` to zero, ``gate_w = 0`` and
+``gate_b = -2.0``.  :meth:`MemoryTrainer.initialize_weights` keeps the same
+scheme (zero ``down``), so the initial delta is exactly zero.
 """
 
 from __future__ import annotations
@@ -45,10 +47,53 @@ KIND_MEMORY = "memory"
 KIND_GENERIC = "generic"
 KINDS = (KIND_MEMORY, KIND_GENERIC)
 
-GATE_BCE_MEMORY = 0.05
-GATE_BCE_GENERIC = 0.2
+GATE_BCE_MEMORY_PHASE1 = 0.4
+GATE_BCE_GENERIC_PHASE1 = 0.8
+GATE_BCE_MEMORY = 0.25
+GATE_BCE_GENERIC = 0.6
+MEMORY_COSINE_WEIGHT = 0.3
+LOW_LAYER_DAMPING = 0.02
+PHASE1_FRACTION = 0.15
+PHASE1_MIN_EPOCHS = 8
 MEMORY_DENOM_EPS = 1e-6
+GATE_MEMORY_THRESHOLD = 0.65
+GATE_GENERIC_THRESHOLD = 0.03
+GATE_SEPARATION_THRESHOLD = 0.60
 STATE_FILENAME = "train-state.json"
+
+
+def phase1_epoch_count(epochs: int) -> int:
+    """Number of gate warm-up epochs for ``epochs`` total epochs.
+
+    The spec asks for the first 15% of epochs with a minimum of 8.  Very short
+    runs (``epochs <= 8``, used by tests and small jobs) keep a phase-2 tail so
+    that ``up``/``down`` still receive training signal.
+    """
+
+    total = int(epochs)
+    if total <= 0:
+        return 0
+    if total == 1:
+        # A single-epoch run must still update up/down.
+        return 0
+    if total <= PHASE1_MIN_EPOCHS:
+        return max(1, total // 2)
+    return min(total, max(PHASE1_MIN_EPOCHS, int(round(total * PHASE1_FRACTION))))
+
+
+def quality_gate_met(metrics: Mapping[str, Any]) -> bool:
+    """Whether the v2 gate quality thresholds are satisfied."""
+
+    memory_gate = float(metrics.get("memory_gate_mean", 0.0))
+    generic_gate = float(metrics.get("generic_gate_mean", 1.0))
+    separation = float(
+        metrics.get("gate_separation", memory_gate - generic_gate)
+    )
+    return (
+        memory_gate >= GATE_MEMORY_THRESHOLD
+        and generic_gate <= GATE_GENERIC_THRESHOLD
+        and separation >= GATE_SEPARATION_THRESHOLD
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -60,8 +105,9 @@ STATE_FILENAME = "train-state.json"
 class TrainSettings:
     """Training hyper-parameters taken from ``job.settings``."""
 
-    epochs: int = 60
+    epochs: int = 80
     learning_rate: float = 1e-3
+    lr_gate: float | None = None
     generic_ratio: float = 0.2
     resume: bool = False
     batch_size: int = 16
@@ -74,6 +120,10 @@ class TrainSettings:
     def __post_init__(self) -> None:
         self.epochs = int(self.epochs)
         self.learning_rate = float(self.learning_rate)
+        if self.lr_gate is None:
+            self.lr_gate = self.learning_rate * 5.0
+        else:
+            self.lr_gate = float(self.lr_gate)
         self.generic_ratio = float(self.generic_ratio)
         self.batch_size = int(self.batch_size)
         self.weight_decay = float(self.weight_decay)
@@ -84,6 +134,8 @@ class TrainSettings:
             raise MoememError("settings.epochs must be >= 0")
         if self.learning_rate <= 0:
             raise MoememError("settings.learning_rate must be > 0")
+        if self.lr_gate <= 0:
+            raise MoememError("settings.lr_gate must be > 0")
         if self.generic_ratio < 0:
             raise MoememError("settings.generic_ratio must be >= 0")
         if self.batch_size < 1:
@@ -97,6 +149,7 @@ class TrainSettings:
         known = {
             "epochs",
             "learning_rate",
+            "lr_gate",
             "generic_ratio",
             "resume",
             "batch_size",
@@ -115,6 +168,7 @@ class TrainSettings:
         return {
             "epochs": self.epochs,
             "learning_rate": self.learning_rate,
+            "lr_gate": self.lr_gate,
             "generic_ratio": self.generic_ratio,
             "resume": self.resume,
             "batch_size": self.batch_size,
@@ -137,6 +191,7 @@ class Dataset:
     layers: tuple[int, ...]
     hidden: int
     queries: np.ndarray | None = None
+    sample_weights: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.base = np.ascontiguousarray(self.base, dtype=np.float32)
@@ -147,6 +202,10 @@ class Dataset:
         self.hidden = int(self.hidden)
         if self.queries is not None:
             self.queries = np.asarray(self.queries, dtype=str)
+        if self.sample_weights is not None:
+            self.sample_weights = np.ascontiguousarray(
+                self.sample_weights, dtype=np.float32
+            )
         self.validate()
 
     def validate(self) -> None:
@@ -170,6 +229,15 @@ class Dataset:
             raise MoememError("dataset kinds/memory_ids length does not match samples")
         if self.queries is not None and len(self.queries) != n:
             raise MoememError("dataset queries length does not match samples")
+        if self.sample_weights is not None:
+            if self.sample_weights.ndim != 1 or len(self.sample_weights) != n:
+                raise MoememError(
+                    "dataset sample_weights must be a 1-D array matching samples"
+                )
+            if not np.isfinite(self.sample_weights).all():
+                raise MoememError("dataset sample_weights contains NaN or Inf values")
+            if (self.sample_weights < 0).any():
+                raise MoememError("dataset sample_weights must be non-negative")
         unknown = sorted({k for k in self.kinds.tolist() if k not in KINDS})
         if unknown:
             raise MoememError(f"dataset has unknown sample kinds: {unknown}")
@@ -208,6 +276,8 @@ class Dataset:
         }
         if self.queries is not None:
             arrays["queries"] = self.queries
+        if self.sample_weights is not None:
+            arrays["sample_weights"] = self.sample_weights.astype(np.float32, copy=False)
         try:
             with open(tmp, "wb") as handle:
                 np.savez(handle, **arrays)
@@ -243,6 +313,11 @@ class Dataset:
                 if "queries" in data
                 else None
             )
+            sample_weights = (
+                np.asarray(data["sample_weights"], dtype=np.float32)
+                if "sample_weights" in data
+                else None
+            )
         return cls(
             base=base,
             teacher=teacher,
@@ -251,6 +326,7 @@ class Dataset:
             layers=layers,
             hidden=hidden,
             queries=queries,
+            sample_weights=sample_weights,
         )
 
 
@@ -261,6 +337,8 @@ class TrainProgress:
     loss: float
     memory_gate_mean: float
     generic_gate_mean: float
+    gate_separation: float = 0.0
+    cosine_sim: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -269,6 +347,8 @@ class TrainProgress:
             "loss": self.loss,
             "memory_gate_mean": self.memory_gate_mean,
             "generic_gate_mean": self.generic_gate_mean,
+            "gate_separation": self.gate_separation,
+            "cosine_sim": self.cosine_sim,
         }
 
 
@@ -384,10 +464,23 @@ class MemoryTrainer:
         chosen = device or resolve_device(torch, self.settings.device)
         self.device = torch.device(chosen)
         self.model = MemoryExpert(config).to(self.device)
+        self.phase1_epochs = phase1_epoch_count(self.settings.epochs)
+        self._low_layer_count = max(1, config.num_layers // 3)
+        core_params = [self.model.up, self.model.down]
+        gate_params = [self.model.gate_w, self.model.gate_b]
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
-            lr=self.settings.learning_rate,
-            weight_decay=self.settings.weight_decay,
+            [
+                {
+                    "params": core_params,
+                    "lr": self.settings.learning_rate,
+                    "weight_decay": self.settings.weight_decay,
+                },
+                {
+                    "params": gate_params,
+                    "lr": self.settings.lr_gate,
+                    "weight_decay": 0.0,
+                },
+            ],
         )
         self._base = torch.from_numpy(dataset.base).to(self.device)
         self._teacher = torch.from_numpy(dataset.teacher).to(self.device)
@@ -397,6 +490,11 @@ class MemoryTrainer:
         self._is_generic = torch.from_numpy(
             np.ascontiguousarray(dataset.kinds == KIND_GENERIC)
         ).to(self.device)
+        if dataset.sample_weights is not None:
+            weights = np.ascontiguousarray(dataset.sample_weights, dtype=np.float32)
+        else:
+            weights = np.ones(dataset.size, dtype=np.float32)
+        self._weights = torch.from_numpy(weights).to(self.device)
         self._generator = torch.Generator(device="cpu")
         self._generator.manual_seed(self.settings.seed + 17)
         self._initialized = False
@@ -405,7 +503,7 @@ class MemoryTrainer:
     # -- initialisation ---------------------------------------------------
 
     def initialize_weights(self) -> None:
-        """Small random ``up``/``down`` init, zero gate weights, gate_b=-5."""
+        """v2 init: small normal ``up``, zero ``down``, zero gate_w, gate_b=-2."""
 
         torch = self.torch
         std = (
@@ -416,18 +514,56 @@ class MemoryTrainer:
         torch.manual_seed(self.settings.seed)
         with torch.no_grad():
             self.model.up.normal_(0.0, std)
-            self.model.down.normal_(0.0, std)
+            self.model.down.zero_()
             self.model.gate_w.zero_()
-            self.model.gate_b.fill_(-5.0)
+            self.model.gate_b.fill_(-2.0)
         self._initialized = True
+
+    def _apply_phase(self, phase: int) -> None:
+        """Freeze ``up``/``down`` during the gate warm-up phase."""
+
+        train_core = int(phase) >= 2
+        if self.model.up.requires_grad != train_core:
+            self.model.up.requires_grad_(train_core)
+        if self.model.down.requires_grad != train_core:
+            self.model.down.requires_grad_(train_core)
 
     # -- loss -------------------------------------------------------------
 
+    @staticmethod
+    def _weighted_average(values: Any, weights: Any) -> Any:
+        expanded = weights
+        if expanded.shape != values.shape:
+            expanded = expanded.expand_as(values)
+        total = expanded.sum()
+        if float(total.detach().item()) <= 0.0:
+            return values.mean()
+        return (values * expanded).sum() / total
+
     def _loss_terms(
-        self, base: Any, teacher: Any, is_memory: Any, is_generic: Any
+        self,
+        base: Any,
+        teacher: Any,
+        is_memory: Any,
+        is_generic: Any,
+        *,
+        phase: int = 2,
+        weights: Any | None = None,
     ) -> tuple[Any, dict[str, float]]:
         torch = self.torch
-        gated, gate = self.model.forward_all(base)
+        phase = 1 if int(phase) <= 1 else 2
+        if weights is None:
+            weights = torch.ones(
+                base.shape[0], device=base.device, dtype=base.dtype
+            )
+        else:
+            weights = weights.reshape(-1)
+            if weights.shape[0] != base.shape[0]:
+                raise MoememError(
+                    "sample weights length does not match the batch size"
+                )
+        gate = self.model.gate_all(base)
+        delta = self.model.raw_delta_all(base)
         total = gate.new_zeros(())
         stats: dict[str, float] = {
             "loss": 0.0,
@@ -437,37 +573,98 @@ class MemoryTrainer:
             "generic_mse": 0.0,
             "generic_loss": 0.0,
             "generic_gate_mean": 0.0,
+            "cosine_sim": 0.0,
+            "gate_separation": 0.0,
+            "damping": 0.0,
+            "phase": float(phase),
         }
         if bool(is_memory.any()):
-            diff = teacher[is_memory] - base[is_memory]
-            pred = gated[is_memory]
-            mse = torch.mean((pred - diff) ** 2)
-            denom = torch.mean(diff**2) + MEMORY_DENOM_EPS
+            w_mem = weights[is_memory]
             gate_mem = gate[is_memory]
             bce_mem = torch.nn.functional.binary_cross_entropy(
-                gate_mem, torch.full_like(gate_mem, 0.5)
+                gate_mem,
+                torch.full_like(gate_mem, 0.85),
+                reduction="none",
             )
-            mem_loss = mse / denom + GATE_BCE_MEMORY * bce_mem
+            if phase == 1:
+                mem_loss = GATE_BCE_MEMORY_PHASE1 * self._weighted_average(
+                    bce_mem, w_mem.unsqueeze(-1)
+                )
+            else:
+                diff = teacher[is_memory] - base[is_memory]
+                pred = delta[is_memory]
+                sq_err = torch.mean((pred - diff) ** 2, dim=(-1, -2))
+                target_sq = torch.mean(diff**2, dim=(-1, -2))
+                mse = self._weighted_average(sq_err, w_mem)
+                denom = self._weighted_average(target_sq, w_mem) + MEMORY_DENOM_EPS
+                cosine = torch.nn.functional.cosine_similarity(
+                    pred, diff, dim=-1, eps=1e-8
+                )
+                # A zero-initialised down projection makes pred exactly zero at
+                # the start of phase 2.  An unweighted 1-cos loss then has a
+                # ~1/eps gradient that swamps the MSE term and inflates Adam's
+                # second moment, freezing the fit for thousands of steps.
+                # Weight the cosine term by how much of the target magnitude
+                # the prediction has reached; the weight is detached so the
+                # gradient stays finite and vanishes at pred == 0.
+                pred_norm = torch.linalg.vector_norm(pred, dim=-1)
+                diff_norm = torch.linalg.vector_norm(diff, dim=-1)
+                cos_weight = torch.clamp(
+                    pred_norm.detach() / (diff_norm.detach() + MEMORY_DENOM_EPS),
+                    max=1.0,
+                )
+                cosine_term = (1.0 - cosine) * cos_weight
+                cosine_sim = self._weighted_average(cosine, w_mem.unsqueeze(-1))
+                cosine_loss = self._weighted_average(
+                    cosine_term, w_mem.unsqueeze(-1).expand_as(cosine_term)
+                )
+                gate_loss = GATE_BCE_MEMORY * self._weighted_average(
+                    bce_mem, w_mem.unsqueeze(-1)
+                )
+                mem_loss = (
+                    mse / denom
+                    + MEMORY_COSINE_WEIGHT * cosine_loss
+                    + gate_loss
+                )
+                stats["memory_mse"] = float(mse.detach().item())
+                stats["cosine_sim"] = float(cosine_sim.detach().item())
             total = total + mem_loss
-            stats["memory_mse"] = float(mse.detach().item())
             stats["memory_loss"] = float(mem_loss.detach().item())
             stats["memory_gate_mean"] = float(gate_mem.detach().mean().item())
         if bool(is_generic.any()):
-            pred_gen = gated[is_generic]
-            gen_mse = torch.mean(pred_gen**2)
+            w_gen = weights[is_generic]
+            pred_gen = delta[is_generic]
             gate_gen = gate[is_generic]
             bce_gen = torch.nn.functional.binary_cross_entropy(
-                gate_gen, torch.zeros_like(gate_gen)
+                gate_gen, torch.zeros_like(gate_gen), reduction="none"
             )
-            gen_branch = self.settings.generic_ratio * gen_mse + GATE_BCE_GENERIC * bce_gen
+            if phase == 1:
+                gen_branch = GATE_BCE_GENERIC_PHASE1 * self._weighted_average(
+                    bce_gen, w_gen.unsqueeze(-1)
+                )
+            else:
+                gen_sq = torch.mean(pred_gen**2, dim=(-1, -2))
+                gen_mse = self._weighted_average(gen_sq, w_gen)
+                gen_branch = self.settings.generic_ratio * gen_mse + (
+                    GATE_BCE_GENERIC
+                    * self._weighted_average(bce_gen, w_gen.unsqueeze(-1))
+                )
+                stats["generic_mse"] = float(gen_mse.detach().item())
             total = total + gen_branch
-            stats["generic_mse"] = float(gen_mse.detach().item())
             stats["generic_loss"] = float(gen_branch.detach().item())
             stats["generic_gate_mean"] = float(gate_gen.detach().mean().item())
+        if phase == 2:
+            low = delta[:, : self._low_layer_count, :]
+            damping = LOW_LAYER_DAMPING * torch.mean(low**2)
+            total = total + damping
+            stats["damping"] = float(damping.detach().item())
+        stats["gate_separation"] = (
+            stats["memory_gate_mean"] - stats["generic_gate_mean"]
+        )
         stats["loss"] = float(total.detach().item())
         return total, stats
 
-    def evaluate(self) -> dict[str, float]:
+    def evaluate(self, *, phase: int = 2) -> dict[str, float]:
         """Full-dataset loss/gate metrics without gradients."""
 
         torch = self.torch
@@ -476,17 +673,26 @@ class MemoryTrainer:
         try:
             with torch.no_grad():
                 _, stats = self._loss_terms(
-                    self._base, self._teacher, self._is_memory, self._is_generic
+                    self._base,
+                    self._teacher,
+                    self._is_memory,
+                    self._is_generic,
+                    phase=phase,
+                    weights=self._weights,
                 )
         finally:
             self.model.train(was_training)
         return stats
 
     def _public_metrics(self, epoch: int, stats: Mapping[str, float]) -> dict[str, float]:
+        memory_gate = float(stats.get("memory_gate_mean", 0.0))
+        generic_gate = float(stats.get("generic_gate_mean", 0.0))
         return {
             "loss": float(stats.get("loss", 0.0)),
-            "memory_gate_mean": float(stats.get("memory_gate_mean", 0.0)),
-            "generic_gate_mean": float(stats.get("generic_gate_mean", 0.0)),
+            "memory_gate_mean": memory_gate,
+            "generic_gate_mean": generic_gate,
+            "gate_separation": memory_gate - generic_gate,
+            "cosine_sim": float(stats.get("cosine_sim", 0.0)),
             "epochs": int(epoch),
         }
 
@@ -615,8 +821,10 @@ class MemoryTrainer:
         n = self.dataset.size
         batch_size = max(1, min(self.settings.batch_size, n))
         for epoch in range(start_epoch, epochs_total + 1):
+            phase = 1 if epoch <= self.phase1_epochs else 2
+            self._apply_phase(phase)
             if cancel_check is not None and cancel_check():
-                stats = self.evaluate()
+                stats = self.evaluate(phase=phase)
                 metrics = self._public_metrics(epoch - 1, stats)
                 self._save_ckpt(checkpoint, epoch - 1, metrics, partial=True, version=version)
                 self.last_metrics = metrics
@@ -638,6 +846,8 @@ class MemoryTrainer:
                     self._teacher[indices],
                     self._is_memory[indices],
                     self._is_generic[indices],
+                    phase=phase,
+                    weights=self._weights[indices],
                 )
                 loss.backward()
                 self.optimizer.step()
@@ -645,7 +855,7 @@ class MemoryTrainer:
                     cancelled = True
                     break
 
-            stats = self.evaluate()
+            stats = self.evaluate(phase=phase)
             metrics = self._public_metrics(epoch, stats)
             last_metrics = metrics
             self.last_metrics = metrics
@@ -666,15 +876,21 @@ class MemoryTrainer:
                         loss=metrics["loss"],
                         memory_gate_mean=metrics["memory_gate_mean"],
                         generic_gate_mean=metrics["generic_gate_mean"],
+                        gate_separation=metrics["gate_separation"],
+                        cosine_sim=metrics["cosine_sim"],
                     )
                 )
             self.logger.info(
-                "epoch %d/%d loss=%.6f memory_gate=%.6f generic_gate=%.6f",
+                "epoch %d/%d phase=%d loss=%.6f memory_gate=%.6f generic_gate=%.6f "
+                "gate_sep=%.6f cosine=%.6f",
                 epoch,
                 epochs_total,
+                phase,
                 metrics["loss"],
                 metrics["memory_gate_mean"],
                 metrics["generic_gate_mean"],
+                metrics["gate_separation"],
+                metrics["cosine_sim"],
             )
 
             if cancelled:

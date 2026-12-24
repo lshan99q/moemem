@@ -66,9 +66,59 @@ class CaptureData:
 
     layers: tuple[int, ...]
     hidden: int
-    array: np.ndarray  # [L, hidden] float32
+    array: np.ndarray  # [K, L, hidden] float32 (K = captured token rows)
     files: list[str]
     directory: str
+
+    @property
+    def tokens(self) -> int:
+        """Number of captured token rows ``K``."""
+
+        return int(self.array.shape[0]) if self.array.ndim == 3 else 0
+
+
+def aligned_tail(
+    base: np.ndarray,
+    teacher: np.ndarray,
+    *,
+    max_tokens: int,
+    drop_last: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slice the trailing ``min(K_b, K_t, max_tokens)`` aligned token rows.
+
+    Both arrays are ``[K, L, D]`` captures of sequences whose tails are the
+    same ``user + assistant`` messages, so aligning from the end gives a
+    strict token-by-token correspondence.
+
+    The v2 engine appends the single generated decode token as the last row
+    (``K = prompt_tokens + 1``); pass ``drop_last=True`` to align only on the
+    prompt tail.  A cached prompt may capture zero rows, in which case the
+    caller should skip the sample.
+    """
+
+    base_arr = np.asarray(base)
+    teacher_arr = np.asarray(teacher)
+    if base_arr.ndim != 3 or teacher_arr.ndim != 3:
+        raise CaptureError(
+            "capture arrays must be [K, L, hidden] "
+            f"(got {base_arr.shape} and {teacher_arr.shape})"
+        )
+    if base_arr.shape[1:] != teacher_arr.shape[1:]:
+        raise CaptureError(
+            f"capture layer/hidden shapes differ: {base_arr.shape} vs {teacher_arr.shape}"
+        )
+    if drop_last:
+        if base_arr.shape[0] > 1:
+            base_arr = base_arr[:-1]
+        if teacher_arr.shape[0] > 1:
+            teacher_arr = teacher_arr[:-1]
+    count = min(int(base_arr.shape[0]), int(teacher_arr.shape[0]), int(max_tokens))
+    if count <= 0:
+        raise CaptureError("capture arrays have no prompt tokens to align")
+    return (
+        np.ascontiguousarray(base_arr[-count:], dtype=np.float32),
+        np.ascontiguousarray(teacher_arr[-count:], dtype=np.float32),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -180,16 +230,27 @@ def chat_once(
     messages: Sequence[Mapping[str, Any]],
     *,
     timeout: float = 120.0,
+    max_tokens: int = 1,
+    temperature: float = 0.0,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
-    """Send one capture chat completion (``max_tokens=1, temperature=0``)."""
+    """Send one chat completion request.
 
-    payload = {
+    Capture requests use the defaults (``max_tokens=1, temperature=0``);
+    teacher-forcing answer generation passes ``max_tokens=64`` and
+    ``reasoning_effort="off"``.
+    """
+
+    payload: dict[str, Any] = {
         "model": model,
         "messages": list(messages),
-        "max_tokens": 1,
-        "temperature": 0,
+        "max_tokens": int(max_tokens),
+        "temperature": temperature,
         "stream": False,
+        "moemem_context": False,
     }
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = str(reasoning_effort)
     url = api_url(api_base, "/v1/chat/completions")
     try:
         resp = runtime.http_request("POST", url, payload, api_key=api_key, timeout=timeout)
@@ -203,6 +264,36 @@ def chat_once(
     if not isinstance(data, dict) or "choices" not in data:
         raise CaptureError("chat completion response is missing 'choices'")
     return data
+
+
+def extract_message_content(data: Mapping[str, Any]) -> str:
+    """Return the assistant message text from a chat-completion response."""
+
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise CaptureError("chat completion response has no choices")
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        raise CaptureError("chat completion choice is not an object")
+    message = first.get("message")
+    content: Any
+    if isinstance(message, Mapping):
+        content = message.get("content")
+    else:
+        content = first.get("text")
+    if content is None:
+        return ""
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, Mapping):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+            elif isinstance(part, str):
+                parts.append(part)
+        return "".join(parts)
+    return str(content)
 
 
 def read_capture_dir(directory: str | Path) -> CaptureData:
@@ -233,23 +324,49 @@ def read_capture_dir(directory: str | Path) -> CaptureData:
         raise CaptureError(f"invalid layers/hidden in {meta_path}: {exc}") from exc
     if hidden <= 0:
         raise CaptureError(f"invalid hidden={hidden} in {meta_path}")
+    tokens_raw = meta.get("tokens")
+    tokens: int | None = None
+    if tokens_raw is not None:
+        try:
+            tokens = int(tokens_raw)
+        except (TypeError, ValueError) as exc:
+            raise CaptureError(f"invalid tokens in {meta_path}: {tokens_raw!r}") from exc
+        if tokens < 0:
+            raise CaptureError(f"invalid tokens={tokens} in {meta_path}")
     files = meta.get("files")
     if not isinstance(files, list) or not files:
         files = [f"cap_{layer}.f32" for layer in layers]
     rows: list[np.ndarray] = []
-    expected_bytes = hidden * 4
+    row_bytes = hidden * 4
+    inferred: int | None = tokens
     for layer in layers:
         path = cap_dir / f"cap_{layer}.f32"
         if not path.is_file():
             raise CaptureError(f"capture file {path} is missing")
         raw = path.read_bytes()
+        if inferred is None:
+            # v1 files had no "tokens" field: infer K from the file size.
+            if len(raw) % row_bytes != 0:
+                raise CaptureError(
+                    f"capture file {path} has {len(raw)} bytes, not a multiple "
+                    f"of hidden*4 ({row_bytes})"
+                )
+            inferred = len(raw) // row_bytes
+        expected_bytes = inferred * row_bytes
         if len(raw) != expected_bytes:
             raise CaptureError(
                 f"capture file {path} has {len(raw)} bytes, expected "
-                f"{expected_bytes} (hidden={hidden})"
+                f"{expected_bytes} (tokens={inferred}, hidden={hidden})"
             )
-        rows.append(np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True))
-    array = np.stack(rows, axis=0).astype(np.float32)
+        rows.append(
+            np.frombuffer(raw, dtype="<f4")
+            .astype(np.float32, copy=True)
+            .reshape(inferred, hidden)
+        )
+    if inferred is None:
+        raise CaptureError(f"capture buffer in {cap_dir} has no token count")
+    # [K, L, hidden]
+    array = np.stack(rows, axis=1).astype(np.float32)
     return CaptureData(
         layers=layers,
         hidden=hidden,
@@ -298,7 +415,78 @@ def flush_capture(
             raise CaptureError(
                 f"flush response layers {resp_layers} do not match capture.json layers {cap.layers}"
             )
+    if data.get("tokens") is not None:
+        try:
+            resp_tokens = int(data["tokens"])
+        except (TypeError, ValueError) as exc:
+            raise CaptureError(f"invalid tokens in flush response: {exc}") from exc
+        if resp_tokens != cap.tokens:
+            raise CaptureError(
+                f"flush response tokens={resp_tokens} does not match capture.json tokens={cap.tokens}"
+            )
     return cap
+
+
+def clear_capture(
+    runtime: Runtime,
+    api_base: str,
+    api_key: str,
+    *,
+    timeout: float = 60.0,
+) -> None:
+    """Clear the engine capture buffers via ``POST /v1/memory/capture/clear``."""
+
+    url = api_url(api_base, "/v1/memory/capture/clear")
+    try:
+        resp = runtime.http_request("POST", url, {}, api_key=api_key, timeout=timeout)
+    except net.HttpConnectionError as exc:
+        raise CaptureError(f"memory capture clear failed: {exc}") from exc
+    if not resp.ok:
+        raise CaptureError(
+            f"memory capture clear failed: HTTP {resp.status}: {resp.error_message()}"
+        )
+    data = resp.json()
+    if isinstance(data, dict) and data.get("ok") is False:
+        raise CaptureError(
+            f"memory capture clear rejected: {data.get('error') or resp.error_message()}"
+        )
+
+
+def set_capture(
+    runtime: Runtime,
+    api_base: str,
+    api_key: str,
+    on: bool,
+    *,
+    timeout: float = 60.0,
+) -> None:
+    """Enable or disable engine-side capture via ``POST /v1/memory/capture``.
+
+    Older engines (or engines without the memory expert) may not expose this
+    endpoint and answer 404; that case is ignored so the caller can fall back
+    to the legacy ``STRATA_MOEMEM_CAPTURE`` behavior.  Other non-2xx responses
+    are reported as :class:`CaptureError`.
+    """
+
+    url = api_url(api_base, "/v1/memory/capture")
+    payload = {"on": bool(on)}
+    try:
+        resp = runtime.http_request(
+            "POST", url, payload, api_key=api_key, timeout=timeout
+        )
+    except net.HttpConnectionError as exc:
+        raise CaptureError(f"memory capture toggle failed: {exc}") from exc
+    if resp.status == 404:
+        return
+    if not resp.ok:
+        raise CaptureError(
+            f"memory capture toggle failed: HTTP {resp.status}: {resp.error_message()}"
+        )
+    data = resp.json()
+    if isinstance(data, dict) and data.get("ok") is False:
+        raise CaptureError(
+            f"memory capture toggle rejected: {data.get('error') or resp.error_message()}"
+        )
 
 
 @dataclass
@@ -313,10 +501,48 @@ class CaptureClient:
     def status(self) -> EngineStatus:
         return fetch_engine_status(self.runtime, self.api_base, self.api_key)
 
-    def chat(self, messages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    def chat(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int = 1,
+        temperature: float = 0.0,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
         return chat_once(
-            self.runtime, self.api_base, self.api_key, self.model, messages
+            self.runtime,
+            self.api_base,
+            self.api_key,
+            self.model,
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
         )
+
+    def generate(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int = 64,
+        temperature: float = 0.0,
+        reasoning_effort: str = "off",
+    ) -> str:
+        """Generate a teacher answer and return its stripped text content."""
+
+        data = self.chat(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+        )
+        return extract_message_content(data).strip()
+
+    def clear(self) -> None:
+        clear_capture(self.runtime, self.api_base, self.api_key)
+
+    def set_capture(self, on: bool) -> None:
+        set_capture(self.runtime, self.api_base, self.api_key, on)
 
     def flush(self, directory: str | Path) -> CaptureData:
         return flush_capture(self.runtime, self.api_base, self.api_key, directory)

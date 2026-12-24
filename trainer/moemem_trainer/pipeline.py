@@ -29,7 +29,9 @@ from .capture import (
     CaptureData,
     MemoryNotEnabledError,
     StrataLifecycle,
+    aligned_tail,
     fetch_engine_status,
+    set_capture,
 )
 from .digest import run_digest
 from .errors import (
@@ -44,7 +46,16 @@ from .proc import ScriptError
 from .generic import select_generic_prompts
 from .model import MemoryExpertConfig
 from .runtime import Runtime
-from .train import Dataset, MemoryTrainer, TrainProgress, TrainSettings
+from .train import (
+    GATE_GENERIC_THRESHOLD,
+    GATE_MEMORY_THRESHOLD,
+    GATE_SEPARATION_THRESHOLD,
+    Dataset,
+    MemoryTrainer,
+    TrainProgress,
+    TrainSettings,
+    quality_gate_met,
+)
 from .weights import atomic_write_json, format_layers_range, parse_layers
 
 LOG = logging.getLogger("moemem_trainer")
@@ -64,7 +75,7 @@ DEFAULT_ENGINE: dict[str, Any] = {
 }
 DEFAULT_SETTINGS: dict[str, Any] = {
     "generic_ratio": 0.2,
-    "epochs": 60,
+    "epochs": 80,
     "learning_rate": 0.001,
     "max_generic_prompts": 24,
     "max_queries_per_memory": 3,
@@ -74,6 +85,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 RELOAD_ATTEMPTS = 3
 RELOAD_RETRY_SLEEP_S = 0.5
 TRAINABLE_MODES = ("digest", "train", "full")
+ANSWER_MAX_TOKENS = 64
+MIN_ANSWER_CHARS = 2
+MEMORY_ALIGN_TOKENS = 256
+GENERIC_ALIGN_TOKENS = 16
+PINNED_SAMPLE_WEIGHT = 1.5
+DEFAULT_SAMPLE_WEIGHT = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +136,42 @@ def build_memory_queries(memory: Mapping[str, Any], max_queries: int) -> list[st
         summary = str(memory.get("summary") or "").strip()
         queries = [f"关于「{summary}」，你记得什么？"]
     return queries[:max_queries]
+
+
+def build_memory_prompt(memory: Mapping[str, Any]) -> str:
+    """Teacher-mode system prompt for one memory (plus related memories)."""
+
+    summary = str(memory.get("summary") or "").strip()
+    detail = str(memory.get("detail") or "").strip() or summary
+    lines = ["以下是关于用户的长期记忆，请据此回答：", f"- {detail}"]
+    related = memory.get("related_memories")
+    if related is None:
+        related = memory.get("related")
+    if isinstance(related, list):
+        for item in related:
+            if isinstance(item, Mapping):
+                text = str(item.get("detail") or item.get("summary") or "").strip()
+            elif isinstance(item, str):
+                text = item.strip()
+            else:
+                text = ""
+            if text and text != detail:
+                lines.append(f"- {text}")
+    return "\n".join(lines)
+
+
+def sample_weight_for(memory: Mapping[str, Any]) -> float:
+    """Per-token loss weight: explicit ``sample_weight`` or pinned 1.5 / 1.0."""
+
+    raw = memory.get("sample_weight")
+    if raw is not None:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            LOG.warning("ignoring non-numeric sample_weight %r", raw)
+    if bool(memory.get("pinned", False)):
+        return PINNED_SAMPLE_WEIGHT
+    return DEFAULT_SAMPLE_WEIGHT
 
 
 def parse_reload_response(resp: net.HttpResponse) -> tuple[bool, str | None]:
@@ -270,7 +323,16 @@ class Pipeline:
             "train": train_result,
         }
         # Mirror the train fields at top level for convenience.
-        for key in ("output", "version", "bytes", "layers", "rank", "metrics", "reloaded"):
+        for key in (
+            "output",
+            "version",
+            "bytes",
+            "layers",
+            "rank",
+            "trained_memory_ids",
+            "metrics",
+            "reloaded",
+        ):
             if key in fields:
                 result[key] = fields[key]
         self._finish_result(result)
@@ -323,16 +385,12 @@ class Pipeline:
             if not isinstance(raw, Mapping):
                 LOG.warning("ignoring non-object memory entry")
                 continue
-            status = str(raw.get("status") or "").strip().lower()
-            pinned = bool(raw.get("pinned", False))
-            if status == "pending" and not pinned:
-                LOG.warning("skipping pending memory %r (not pinned)", raw.get("id"))
-                continue
+            # Selection / sleep replay happens in the plugin ledger; the
+            # trainer uses the list exactly as passed in.
             memories.append(raw)
         if not memories:
             raise PipelineError(
-                "no trainable memories in job.train.memories "
-                "(only internalized or pinned memories are trained)"
+                "no trainable memories in job.train.memories"
             )
 
         settings_raw = dict(DEFAULT_SETTINGS)
@@ -405,124 +463,251 @@ class Pipeline:
         strata.start_capture()
         self._raise_if_cancelled("cancelled after starting capture instance")
 
-        # Verify engine memory status before touching capture endpoints.
-        self._emit_progress("capture", 0.05, "checking engine memory status")
-        status = fetch_engine_status(self.runtime, self.api_base, self.api_key)
-        if status.layers and tuple(sorted(status.layers)) != tuple(expected_layers):
-            raise CaptureError(
-                f"engine memory layers {format_layers_range(status.layers)} do not match "
-                f"job engine.memory_layers {format_layers_range(expected_layers)}; "
-                "fix the engine config or the job"
-            )
-        if status.rank and status.rank != expected_rank:
-            raise CaptureError(
-                f"engine memory rank {status.rank} does not match job "
-                f"engine.memory_rank {expected_rank}; fix the engine config or the job"
-            )
-        if not status.capture:
-            raise CaptureError(
-                "engine memory capture is not enabled (status.capture=false); make sure "
-                "the engine honors STRATA_MOEMEM_CAPTURE=1 and exposes /v1/memory/capture/flush"
-            )
-        layers = tuple(status.layers) if status.layers else tuple(expected_layers)
-        layers = tuple(sorted(layers))
-        rank = int(status.rank or expected_rank)
-        hidden = int(status.hidden or 0)
-
-        # Step 4-5: capture memory and generic samples.
-        client = CaptureClient(self.runtime, self.api_base, self.api_key, self.model)
-        base_arrays: list[np.ndarray] = []
-        teacher_arrays: list[np.ndarray] = []
-        kinds: list[str] = []
-        memory_ids: list[str] = []
-        queries_record: list[str] = []
-        total_steps = max(1, len(plan) + len(generic_prompts))
-        done = 0
-        seq = 0
-
-        def check_capture(cap: CaptureData, label: str) -> None:
-            nonlocal hidden
-            if tuple(cap.layers) != tuple(expected_layers):
+        try:
+            set_capture(self.runtime, self.api_base, self.api_key, True)
+            # Verify engine memory status before touching capture endpoints.
+            self._emit_progress("capture", 0.05, "checking engine memory status")
+            status = fetch_engine_status(self.runtime, self.api_base, self.api_key)
+            if status.layers and tuple(sorted(status.layers)) != tuple(expected_layers):
                 raise CaptureError(
-                    f"{label}: capture layers {format_layers_range(cap.layers)} do not match "
-                    f"engine memory layers {format_layers_range(expected_layers)}"
+                    f"engine memory layers {format_layers_range(status.layers)} do not match "
+                    f"job engine.memory_layers {format_layers_range(expected_layers)}; "
+                    "fix the engine config or the job"
                 )
-            if hidden and cap.hidden != hidden:
+            if status.rank and status.rank != expected_rank:
                 raise CaptureError(
-                    f"{label}: capture hidden {cap.hidden} does not match engine hidden {hidden}"
+                    f"engine memory rank {status.rank} does not match job "
+                    f"engine.memory_rank {expected_rank}; fix the engine config or the job"
                 )
-            if not hidden:
-                hidden = cap.hidden
+            if not status.capture:
+                raise CaptureError(
+                    "engine memory capture is not enabled (status.capture=false); make sure "
+                    "the engine exposes /v1/memory/capture and /v1/memory/capture/flush "
+                    "(or honors STRATA_MOEMEM_CAPTURE=1)"
+                )
+            layers = tuple(status.layers) if status.layers else tuple(expected_layers)
+            layers = tuple(sorted(layers))
+            rank = int(status.rank or expected_rank)
+            hidden = int(status.hidden or 0)
 
-        for memory, query in plan:
-            self._raise_if_cancelled("cancelled during capture")
-            memory_id = str(memory.get("id") or "")
-            summary = str(memory.get("summary") or "").strip()
-            detail = str(memory.get("detail") or "").strip() or summary
-            base_dir = capture_root / f"{seq}_base"
-            teacher_dir = capture_root / f"{seq}_teacher"
+            # Step 4-5: capture memory and generic samples.
+            client = CaptureClient(self.runtime, self.api_base, self.api_key, self.model)
+            base_arrays: list[np.ndarray] = []
+            teacher_arrays: list[np.ndarray] = []
+            kinds: list[str] = []
+            memory_ids: list[str] = []
+            queries_record: list[str] = []
+            sample_weights: list[float] = []
+            trained_memory_ids: list[str] = []
+            total_steps = max(1, len(plan) + len(generic_prompts))
+            done = 0
+            seq = 0
+
+            def check_capture(cap: CaptureData, label: str) -> None:
+                nonlocal hidden
+                if tuple(cap.layers) != tuple(expected_layers):
+                    raise CaptureError(
+                        f"{label}: capture layers {format_layers_range(cap.layers)} do not match "
+                        f"engine memory layers {format_layers_range(expected_layers)}"
+                    )
+                if hidden and cap.hidden != hidden:
+                    raise CaptureError(
+                        f"{label}: capture hidden {cap.hidden} does not match engine hidden {hidden}"
+                    )
+                if not hidden:
+                    hidden = cap.hidden
+
+            for memory, query in plan:
+                self._raise_if_cancelled("cancelled during capture")
+                memory_id = str(memory.get("id") or "")
+                memory_prompt = build_memory_prompt(memory)
+                base_dir = capture_root / f"{seq}_base"
+                teacher_dir = capture_root / f"{seq}_teacher"
+                try:
+                    answer = client.generate(
+                        [
+                            {"role": "system", "content": memory_prompt},
+                            {"role": "user", "content": query},
+                        ],
+                        max_tokens=ANSWER_MAX_TOKENS,
+                        temperature=0.0,
+                        reasoning_effort="off",
+                    )
+                except MemoryNotEnabledError:
+                    raise
+                except CaptureError as exc:
+                    raise CaptureError(
+                        f"teacher answer generation failed for memory {memory_id!r} "
+                        f"(query {query!r}): {exc}"
+                    ) from exc
+                if len(answer.strip()) < MIN_ANSWER_CHARS:
+                    done += 1
+                    LOG.warning(
+                        "skipping memory %r query %r: teacher answer too short",
+                        memory_id,
+                        query,
+                    )
+                    self._emit_progress(
+                        "capture",
+                        0.05 + 0.85 * (done / total_steps),
+                        f"skipped memory {memory_id} query {done}/{len(plan)} "
+                        "(answer too short)",
+                    )
+                    continue
+                base_msgs = [
+                    {"role": "user", "content": query},
+                    {"role": "assistant", "content": answer},
+                ]
+                teacher_msgs = [
+                    {"role": "system", "content": memory_prompt},
+                    *base_msgs,
+                ]
+                try:
+                    client.clear()
+                    client.chat(teacher_msgs, max_tokens=1, reasoning_effort="off")
+                    teacher_cap = client.flush(teacher_dir)
+                    client.clear()
+                    client.chat(base_msgs, max_tokens=1, reasoning_effort="off")
+                    base_cap = client.flush(base_dir)
+                except MemoryNotEnabledError:
+                    raise
+                except CaptureError as exc:
+                    raise CaptureError(
+                        f"capture failed for memory {memory_id!r} (query {query!r}): {exc}"
+                    ) from exc
+                check_capture(base_cap, f"{seq}_base")
+                check_capture(teacher_cap, f"{seq}_teacher")
+                try:
+                    base_arr, teacher_arr = aligned_tail(
+                        base_cap.array,
+                        teacher_cap.array,
+                        max_tokens=MEMORY_ALIGN_TOKENS,
+                        drop_last=True,
+                    )
+                except CaptureError as exc:
+                    done += 1
+                    LOG.warning(
+                        "skipping memory %r query %r: %s", memory_id, query, exc
+                    )
+                    self._emit_progress(
+                        "capture",
+                        0.05 + 0.85 * (done / total_steps),
+                        f"skipped memory {memory_id} query {done}/{len(plan)} "
+                        f"({exc})",
+                    )
+                    continue
+                base_arrays.append(base_arr)
+                teacher_arrays.append(teacher_arr)
+                tokens = int(base_arr.shape[0])
+                kinds.extend(["memory"] * tokens)
+                memory_ids.extend([memory_id] * tokens)
+                queries_record.extend([query] * tokens)
+                weight = sample_weight_for(memory)
+                sample_weights.extend([weight] * tokens)
+                if memory_id and memory_id not in trained_memory_ids:
+                    trained_memory_ids.append(memory_id)
+                seq += 1
+                done += 1
+                self._emit_progress(
+                    "capture",
+                    0.05 + 0.85 * (done / total_steps),
+                    f"captured memory {memory_id} query {done}/{len(plan)} "
+                    f"tokens={base_arr.shape[0]}",
+                )
+
+            for prompt in generic_prompts:
+                self._raise_if_cancelled("cancelled during capture")
+                base_dir = capture_root / f"{seq}_base"
+                try:
+                    answer = client.generate(
+                        [{"role": "user", "content": prompt}],
+                        max_tokens=ANSWER_MAX_TOKENS,
+                        temperature=0.0,
+                        reasoning_effort="off",
+                    )
+                except MemoryNotEnabledError:
+                    raise
+                except CaptureError as exc:
+                    raise CaptureError(
+                        f"generic answer generation failed for prompt {prompt!r}: {exc}"
+                    ) from exc
+                if len(answer.strip()) < MIN_ANSWER_CHARS:
+                    done += 1
+                    LOG.warning("skipping generic prompt %r: answer too short", prompt)
+                    self._emit_progress(
+                        "capture",
+                        0.05 + 0.85 * (done / total_steps),
+                        f"skipped generic sample {done - len(plan)}/{len(generic_prompts)} "
+                        "(answer too short)",
+                    )
+                    continue
+                base_msgs = [
+                    {"role": "user", "content": prompt},
+                    {"role": "assistant", "content": answer},
+                ]
+                try:
+                    client.clear()
+                    client.chat(base_msgs, max_tokens=1, reasoning_effort="off")
+                    base_cap = client.flush(base_dir)
+                except MemoryNotEnabledError:
+                    raise
+                except CaptureError as exc:
+                    raise CaptureError(
+                        f"capture failed for generic prompt {prompt!r}: {exc}"
+                    ) from exc
+                check_capture(base_cap, f"{seq}_base")
+                try:
+                    base_arr, teacher_arr = aligned_tail(
+                        base_cap.array,
+                        base_cap.array,
+                        max_tokens=GENERIC_ALIGN_TOKENS,
+                        drop_last=True,
+                    )
+                except CaptureError as exc:
+                    done += 1
+                    LOG.warning("skipping generic prompt %r: %s", prompt, exc)
+                    self._emit_progress(
+                        "capture",
+                        0.05 + 0.85 * (done / total_steps),
+                        f"skipped generic sample {done - len(plan)}/"
+                        f"{len(generic_prompts)} ({exc})",
+                    )
+                    continue
+                base_arrays.append(base_arr)
+                teacher_arrays.append(teacher_arr.copy())
+                tokens = int(base_arr.shape[0])
+                kinds.extend(["generic"] * tokens)
+                memory_ids.extend([""] * tokens)
+                queries_record.extend([prompt] * tokens)
+                sample_weights.extend(
+                    [DEFAULT_SAMPLE_WEIGHT] * tokens
+                )
+                seq += 1
+                done += 1
+                self._emit_progress(
+                    "capture",
+                    0.05 + 0.85 * (done / total_steps),
+                    f"captured generic sample {done - len(plan)}/{len(generic_prompts)}",
+                )
+
+            if hidden <= 0:
+                raise CaptureError("engine did not report a hidden dimension and no capture data exists")
+            if not base_arrays:
+                raise CaptureError(
+                    "no usable capture samples: every generated answer was empty or too short"
+                )
+            if not trained_memory_ids:
+                raise CaptureError(
+                    "no memory answers captured: every teacher answer was empty or too short"
+                )
+
+        finally:
             try:
-                client.chat([{"role": "user", "content": query}])
-                base_cap = client.flush(base_dir)
-                system_message = f"以下是关于用户的长期记忆，请据此回答：\n- {detail}"
-                client.chat(
-                    [
-                        {"role": "system", "content": system_message},
-                        {"role": "user", "content": query},
-                    ]
+                set_capture(self.runtime, self.api_base, self.api_key, False)
+            except CaptureError as exc:
+                self.runtime.log_warning(
+                    f"failed to disable engine memory capture: {exc}"
                 )
-                teacher_cap = client.flush(teacher_dir)
-            except MemoryNotEnabledError:
-                raise
-            except CaptureError as exc:
-                raise CaptureError(
-                    f"capture failed for memory {memory_id!r} (query {query!r}): {exc}"
-                ) from exc
-            check_capture(base_cap, f"{seq}_base")
-            check_capture(teacher_cap, f"{seq}_teacher")
-            base_arrays.append(base_cap.array)
-            teacher_arrays.append(teacher_cap.array)
-            kinds.append("memory")
-            memory_ids.append(memory_id)
-            queries_record.append(query)
-            seq += 1
-            done += 1
-            self._emit_progress(
-                "capture",
-                0.05 + 0.85 * (done / total_steps),
-                f"captured memory {memory_id} query {done}/{len(plan)}",
-            )
-
-        for prompt in generic_prompts:
-            self._raise_if_cancelled("cancelled during capture")
-            base_dir = capture_root / f"{seq}_base"
-            try:
-                client.chat([{"role": "user", "content": prompt}])
-                base_cap = client.flush(base_dir)
-            except MemoryNotEnabledError:
-                raise
-            except CaptureError as exc:
-                raise CaptureError(
-                    f"capture failed for generic prompt {prompt!r}: {exc}"
-                ) from exc
-            check_capture(base_cap, f"{seq}_base")
-            base_arrays.append(base_cap.array)
-            teacher_arrays.append(base_cap.array.copy())
-            kinds.append("generic")
-            memory_ids.append("")
-            queries_record.append(prompt)
-            seq += 1
-            done += 1
-            self._emit_progress(
-                "capture",
-                0.05 + 0.85 * (done / total_steps),
-                f"captured generic sample {done - len(plan)}/{len(generic_prompts)}",
-            )
-
-        if hidden <= 0:
-            raise CaptureError("engine did not report a hidden dimension and no capture data exists")
-        if len(base_arrays) != len(plan) + len(generic_prompts):
-            raise CaptureError("internal error: capture sample count mismatch")
 
         # Step 6: stop the capture instance and save dataset.npz.
         self._emit_progress("capture", 0.92, "stopping capture-mode Strata")
@@ -530,13 +715,16 @@ class Pipeline:
         self._raise_if_cancelled("cancelled before training")
         self._emit_progress("capture", 0.95, "saving dataset.npz")
         dataset = Dataset(
-            base=np.stack(base_arrays, axis=0).astype(np.float32, copy=False),
-            teacher=np.stack(teacher_arrays, axis=0).astype(np.float32, copy=False),
+            base=np.concatenate(base_arrays, axis=0).astype(np.float32, copy=False),
+            teacher=np.concatenate(teacher_arrays, axis=0).astype(
+                np.float32, copy=False
+            ),
             kinds=np.asarray(kinds, dtype=str),
             memory_ids=np.asarray(memory_ids, dtype=str),
             layers=layers,
             hidden=hidden,
             queries=np.asarray(queries_record, dtype=str),
+            sample_weights=np.asarray(sample_weights, dtype=np.float32),
         )
         dataset_path = capture_root / "dataset.npz"
         dataset.save(dataset_path)
@@ -589,6 +777,16 @@ class Pipeline:
             cancel_check=self.cancel.is_cancelled,
             progress_callback=on_progress,
         )
+        if not quality_gate_met(outcome.metrics):
+            self.runtime.log_warning(
+                "training finished below v2 gate quality thresholds "
+                f"(memory_gate_mean={outcome.metrics.get('memory_gate_mean', 0.0):.4f} "
+                f">= {GATE_MEMORY_THRESHOLD}, "
+                f"generic_gate_mean={outcome.metrics.get('generic_gate_mean', 1.0):.4f} "
+                f"<= {GATE_GENERIC_THRESHOLD}, "
+                f"gate_separation={outcome.metrics.get('gate_separation', 0.0):.4f} "
+                f">= {GATE_SEPARATION_THRESHOLD})"
+            )
         self._emit_progress(
             "train",
             1.0,
@@ -628,6 +826,7 @@ class Pipeline:
             "bytes": size_bytes,
             "layers": format_layers_range(layers),
             "rank": int(rank),
+            "trained_memory_ids": list(trained_memory_ids),
             "metrics": dict(outcome.metrics),
             "reloaded": bool(reloaded),
             "elapsed_s": round(self._elapsed(), 3),

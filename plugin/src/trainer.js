@@ -10,9 +10,10 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { ApiError } from './errors.js';
 
 export const JOB_MODES = ['digest', 'train', 'full'];
+export const DEFAULT_REPLAY_K = 10;
 export const DEFAULT_JOB_SETTINGS = {
   generic_ratio: 0.2,
-  epochs: 60,
+  epochs: 80,
   learning_rate: 0.001,
   max_generic_prompts: 24,
   max_queries_per_memory: 3,
@@ -62,6 +63,26 @@ export function jobSettings(config) {
 }
 
 /**
+ * Sleep replay (V2_UPGRADE_SPEC §4.3.3): every pinned memory plus the top K
+ * by strength from the already-consolidated pool.  Deduplicated by id.
+ * @param {object[]} memories trainable, already consolidated memories
+ * @param {number} [k]
+ */
+export function selectReplayMemories(memories, k = DEFAULT_REPLAY_K) {
+  const limit = Number.isInteger(k) && k >= 0 ? k : DEFAULT_REPLAY_K;
+  const sorted = [...(Array.isArray(memories) ? memories : [])]
+    .sort((a, b) => (Number(b.strength) - Number(a.strength))
+      || (Number(b.mentions) - Number(a.mentions))
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const picked = new Map();
+  for (const memory of sorted) {
+    if (memory.pinned) picked.set(memory.id, memory);
+  }
+  for (const memory of sorted.slice(0, limit)) picked.set(memory.id, memory);
+  return [...picked.values()];
+}
+
+/**
  * Build a job object per CONTRACT.md §3.1.
  * @param {object} config effective config
  * @param {import('./ledger.js').Ledger} ledger
@@ -86,29 +107,61 @@ export function buildJob(config, ledger, { jobId = newJobId(), mode = 'full', no
 
   if (mode === 'digest' || mode === 'full') {
     const turns = ledger.uncapturedTurns(1000).map((turn) => ({ role: turn.role, content: turn.content }));
-    const existing = ledger.listMemories().map((memory) => ({
+    const existing = ledger.listMemories()
+      .filter((memory) => memory.storedStatus !== 'archived')
+      .map((memory) => ({
       id: memory.id,
       summary: memory.summary,
       detail: memory.detail,
       category: memory.category,
       status: memory.status,
       history: memory.history,
+      importance: memory.importance,
+      mentions: memory.mentions,
+      strength: memory.strength,
+      entities: memory.entities,
+      consolidated: memory.consolidated,
+      source_ids: memory.sourceIds,
     }));
     job.digest = { turns, existing_memories: existing };
   }
 
   if (mode === 'train' || mode === 'full') {
-    const memories = ledger.trainableMemories().map((memory) => ({
-      id: memory.id,
-      summary: memory.summary,
-      detail: memory.detail,
-      category: memory.category,
-      queries: memory.queries,
-      pinned: memory.pinned,
-    }));
+    const trainable = ledger.trainableMemories();
+    // Fresh/updated memories not yet in the current weights plus replayed
+    // core memories (pinned + top-K strength) already consolidated.
+    const fresh = trainable.filter((memory) => !memory.consolidated);
+    const replay = selectReplayMemories(
+      trainable.filter((memory) => memory.consolidated),
+      config.replayK ?? DEFAULT_REPLAY_K,
+    );
+    const seen = new Set();
+    const memories = [];
+    for (const [list, isReplay] of [[fresh, false], [replay, true]]) {
+      for (const memory of list) {
+        if (seen.has(memory.id)) continue;
+        seen.add(memory.id);
+        memories.push({
+          id: memory.id,
+          summary: memory.summary,
+          detail: memory.detail,
+          category: memory.category,
+          queries: memory.queries,
+          pinned: memory.pinned,
+          sample_weight: memory.pinned ? 1.5 : 1.0,
+          replay: isReplay,
+          importance: memory.importance,
+          strength: memory.strength,
+          mentions: memory.mentions,
+          entities: memory.entities,
+          consolidated: memory.consolidated,
+        });
+      }
+    }
     const targetVersion = version || ledger.nextVersion();
     job.train = {
       memories,
+      replay_k: config.replayK ?? DEFAULT_REPLAY_K,
       generic_prompts: Array.isArray(config.genericPrompts) ? config.genericPrompts : [],
       output: path.join(stateDir, 'memory.safetensors'),
       checkpoint: path.join(stateDir, 'checkpoint.safetensors'),

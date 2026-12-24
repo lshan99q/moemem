@@ -224,6 +224,7 @@ export class MoememRuntime {
     const jobState = this.trainer.getState();
     const active = Boolean(this.trainer.isActive() || this.pipelineActive);
     const jobMode = jobState.mode || (this.pipelineActive ? 'digest' : null);
+    const sleepPhase = active ? (jobState.phase || (jobMode === 'train' ? 'train' : 'digest')) : null;
     let state = 'ready';
     if (active) state = (jobState.phase === 'digest' || jobMode === 'digest') ? 'digesting' : 'training';
     else if (this.paused) state = 'paused';
@@ -236,6 +237,8 @@ export class MoememRuntime {
       incognito: this.incognito,
       incognitoSessions: [...this.incognitoSessions],
       state,
+      sleeping: active,
+      sleepPhase,
       engine: {
         ok: Boolean(engine.ok),
         reachable: Boolean(engine.reachable),
@@ -249,7 +252,7 @@ export class MoememRuntime {
       ledger: counts,
       job: {
         active,
-        phase: jobState.phase,
+        phase: jobState.phase || sleepPhase,
         progress: jobState.progress,
         message: jobState.message,
         id: jobState.id,
@@ -320,6 +323,12 @@ export class MoememRuntime {
     if (!this.config.enabled) throw new ApiError(400, 'moemem is disabled');
     if (this.pipelineActive || this.trainer.isActive()) throw new ApiError(409, 'a job is already running');
     if (this.ledger.countUncapturedTurns() === 0) throw new ApiError(400, 'no pending turns to consolidate');
+    // Ebbinghaus decay runs before every sleep consolidation (spec §4.3.1).
+    try {
+      this.ledger.decayMemories({ now: this.now() });
+    } catch (error) {
+      this.logger?.warn?.(`[moemem] memory decay failed: ${error.message}`);
+    }
     this.pipelineActive = true;
     this.lastError = null;
     const run = this._runPipeline(trigger).finally(() => {
@@ -362,16 +371,21 @@ export class MoememRuntime {
       this.ledger.setSetting('lastJobResult', {
         ok: true, stage: 'digest', at: nowIso(now), jobId: digestRes.jobId, trigger,
         added: merged.added.length, updated: merged.updated.length,
+        reinforced: merged.reinforced?.length ?? 0, consolidated: merged.consolidated?.length ?? 0,
         discarded: merged.discarded.length, pending: merged.pending, internalized: merged.internalized,
       });
       this.ledger.addEvent('digest_done', {
         jobId: digestRes.jobId, trigger, added: merged.added.length, updated: merged.updated.length,
+        reinforced: merged.reinforced?.length ?? 0, consolidated: merged.consolidated?.length ?? 0,
         discarded: merged.discarded.length, pending: merged.pending, internalized: merged.internalized,
       }, { now });
       this._clearError();
 
       let trainRes = null;
-      if (this.config.writeMode !== 'confirm' && merged.internalized > 0) {
+      // Reinforce/consolidate also produce unconsolidated memories even when
+      // no new internalized item was added, so gate on the ledger state.
+      if (this.config.writeMode !== 'confirm'
+        && this.ledger.trainableMemories().some((memory) => !memory.consolidated)) {
         trainRes = await this._runTrain();
       }
       return {
@@ -380,6 +394,8 @@ export class MoememRuntime {
           jobId: digestRes.jobId,
           added: merged.added.length,
           updated: merged.updated.length,
+          reinforced: merged.reinforced?.length ?? 0,
+          consolidated: merged.consolidated?.length ?? 0,
           discarded: merged.discarded.length,
           pending: merged.pending,
           internalized: merged.internalized,
@@ -396,7 +412,9 @@ export class MoememRuntime {
   runTrainOnly() {
     if (!this.config.enabled) throw new ApiError(400, 'moemem is disabled');
     if (this.pipelineActive || this.trainer.isActive()) throw new ApiError(409, 'a job is already running');
-    if (this.ledger.trainableMemories().length === 0) throw new ApiError(400, 'no internalized memories to train');
+    if (!this.ledger.trainableMemories().some((memory) => !memory.consolidated)) {
+      throw new ApiError(400, 'no internalized memories to train');
+    }
     this.pipelineActive = true;
     this.lastError = null;
     const run = this._runTrain().finally(() => {
@@ -408,7 +426,7 @@ export class MoememRuntime {
   }
 
   async _runTrain() {
-    const trainedIds = this.ledger.trainableMemories().map((memory) => memory.id);
+    const fallbackIds = this.ledger.trainableMemories().map((memory) => memory.id);
     let res;
     try {
       res = await this.trainer.run('train');
@@ -426,6 +444,10 @@ export class MoememRuntime {
       return { ok: false, stage: 'train', error: res.error };
     }
     try {
+      const result = res.result || {};
+      const trainedIds = Array.isArray(result.trained_memory_ids)
+        ? result.trained_memory_ids.filter((id) => typeof id === 'string')
+        : fallbackIds;
       const finalized = this._finalizeTrain(res, trainedIds);
       return { ok: true, ...finalized };
     } catch (error) {
@@ -453,6 +475,7 @@ export class MoememRuntime {
     const bytes = fs.statSync(snapshotPath).size;
     parseSafetensors(fs.readFileSync(snapshotPath), { requireMoemem: true });
 
+    this.ledger.markConsolidated(trainedIds, { now });
     this.ledger.setMemoriesVersion(trainedIds, version, { now });
     const ledgerExport = this.ledger.exportLedger(version, { now });
     fs.writeFileSync(path.join(snapshotDir, `${version}.json`), `${JSON.stringify(ledgerExport, null, 2)}\n`);
@@ -516,7 +539,8 @@ export class MoememRuntime {
     try {
       if (existing) {
         const patch = {};
-        for (const key of ['summary', 'detail', 'category', 'status', 'pinned', 'queries', 'sensitive']) {
+        for (const key of ['summary', 'detail', 'category', 'status', 'pinned', 'queries', 'sensitive',
+          'importance', 'mentions', 'strength', 'entities', 'consolidated', 'sourceIds']) {
           if (body[key] !== undefined) patch[key] = body[key];
         }
         if (patch.status === 'pinned') {
@@ -539,6 +563,12 @@ export class MoememRuntime {
         pinned: body.pinned,
         sensitive: body.sensitive,
         queries: body.queries,
+        importance: body.importance,
+        mentions: body.mentions,
+        strength: body.strength,
+        entities: body.entities,
+        consolidated: body.consolidated,
+        sourceIds: body.sourceIds,
       }, { now });
       this.ledger.addEvent('memory_added', { id: memory.id, status: memory.status }, { now });
       if (memory.storedStatus === 'internalized') this._queueTrain();

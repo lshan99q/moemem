@@ -15,7 +15,8 @@ parameter          shape
 For layer input ``x`` the memory delta is::
 
     gate  = sigmoid(dot(gate_w, x) / sqrt(hidden) + gate_b)
-    delta = gate * (down @ (up @ x))
+    h     = silu(up @ x)
+    delta = gate * (down @ h)
 """
 
 from __future__ import annotations
@@ -126,8 +127,11 @@ class MemoryExpertConfig:
 class MemoryExpert(nn.Module):
     """Vectorised per-layer memory experts.
 
-    Parameters are initialised exactly as required by the contract:
-    ``up``/``down`` zeros, ``gate_w`` zeros and ``gate_b`` = -5.0.
+    Parameters follow the v2 specification: ``up`` is a small normal
+    (``std = 1 / sqrt(hidden)``), ``down`` is zero-initialised, ``gate_w`` is
+    zero and ``gate_b`` = -2.0.  With a zero ``down`` the initial delta is
+    exactly zero while ``down`` still receives a non-zero gradient through the
+    SiLU-activated hidden state.
     """
 
     def __init__(self, config: MemoryExpertConfig, *, dtype: torch.dtype = torch.float32):
@@ -136,13 +140,14 @@ class MemoryExpert(nn.Module):
         self.dtype = dtype
         num_layers = config.num_layers
         self.up = nn.Parameter(
-            torch.zeros(num_layers, config.rank, config.hidden, dtype=dtype)
+            torch.empty(num_layers, config.rank, config.hidden, dtype=dtype)
         )
+        nn.init.normal_(self.up, mean=0.0, std=1.0 / math.sqrt(config.hidden))
         self.down = nn.Parameter(
             torch.zeros(num_layers, config.hidden, config.rank, dtype=dtype)
         )
         self.gate_w = nn.Parameter(torch.zeros(num_layers, config.hidden, dtype=dtype))
-        self.gate_b = nn.Parameter(torch.full((num_layers,), -5.0, dtype=dtype))
+        self.gate_b = nn.Parameter(torch.full((num_layers,), -2.0, dtype=dtype))
         self._layer_pos = {layer: idx for idx, layer in enumerate(config.layers)}
 
     # -- helpers ---------------------------------------------------------
@@ -187,9 +192,10 @@ class MemoryExpert(nn.Module):
         return torch.sigmoid(self.gate_logits_all(x))
 
     def raw_delta_all(self, x: torch.Tensor) -> torch.Tensor:
-        """Ungated ``down @ (up @ x)`` for ``x`` shaped ``[..., L, D]``."""
+        """Ungated ``down @ silu(up @ x)`` for ``x`` shaped ``[..., L, D]``."""
 
         h = torch.einsum("...ld,lrd->...lr", x, self.up)
+        h = torch.nn.functional.silu(h)
         return torch.einsum("...lr,ldr->...ld", h, self.down)
 
     def forward_all(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -220,10 +226,11 @@ class MemoryExpert(nn.Module):
         return torch.sigmoid(self.gate_logits_layer(x, layer))
 
     def raw_delta(self, x: torch.Tensor, layer: int) -> torch.Tensor:
-        """Ungated ``down @ (up @ x)`` for one layer."""
+        """Ungated ``down @ silu(up @ x)`` for one layer."""
 
         pos = self.layer_position(layer)
         h = torch.einsum("...d,rd->...r", x, self.up[pos])
+        h = torch.nn.functional.silu(h)
         return torch.einsum("...r,dr->...d", h, self.down[pos])
 
     def delta(self, x: torch.Tensor, layer: int) -> torch.Tensor:

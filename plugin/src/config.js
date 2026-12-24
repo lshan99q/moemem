@@ -56,6 +56,7 @@ export function defaultConfig() {
     },
     writeMode: 'auto',
     genericRatio: 0.2,
+    replayK: 10,
     captureEnabled: true,
     autoReload: true,
     // --- extensions (not in §4.1, safe defaults) ---
@@ -66,7 +67,7 @@ export function defaultConfig() {
     maxTurnsPerDigest: 500,
     maxStoredTurns: 5000,
     train: {
-      epochs: 60,
+      epochs: 80,
       learningRate: 0.001,
       maxGenericPrompts: 24,
       maxQueriesPerMemory: 3,
@@ -132,6 +133,7 @@ export function validateConfig(input) {
   if (!isBool(config.autoReload)) errors.push('autoReload must be a boolean');
   if (!WRITE_MODES.includes(config.writeMode)) errors.push(`writeMode must be one of ${WRITE_MODES.join(', ')}`);
   checkRange(errors, 'genericRatio', config.genericRatio, 0, 1);
+  checkRange(errors, 'replayK', config.replayK, 0, 100, { int: true });
   checkRange(errors, 'maxTurnChars', config.maxTurnChars, 100, 100000, { int: true });
   checkRange(errors, 'maxTurnsPerDigest', config.maxTurnsPerDigest, 1, 100000, { int: true });
   checkRange(errors, 'maxStoredTurns', config.maxStoredTurns, 10, 1000000, { int: true });

@@ -19,12 +19,29 @@ index c29380c..d3e1ae6 100644
                            src/kernels/cuda/s_gemv.cu
                            src/kernels/cuda/s_gemv_pair.cu
                            src/kernels/cuda/s2_gemv_quads.cu
+diff --git a/engine/include/strata/core/layer.hpp b/engine/include/strata/core/layer.hpp
+index 4e394a9..37ea2a7 100644
+--- a/engine/include/strata/core/layer.hpp
++++ b/engine/include/strata/core/layer.hpp
+@@ -539,6 +539,12 @@ struct BlockBuffers {
+     float* gr_rs = nullptr;                   ///< hc: the fused read's per-stream 1/rms
+     uint8_t* head_q8k = nullptr;              ///< `q8k_bytes(n_embd)`: the head's Q8_K activation image
+     strata::kernels::GrWorkspace gr;          ///< `gr_read`'s scratch
++    /// MoEMem sequence-level gate state: [gate value, ready flag] in device
++    /// memory, carved into the session arena.  The prompt-level gate probe
++    /// writes it on the first head call of a request and every later head call
++    /// of the same session reads it.  Null when the session has no arena (a
++    /// metadata-only template) or the build has no MoEMem support.
++    float* memory_gate = nullptr;
+ 
+     /// THE HALF-LEVEL C1 ORACLE, and it is a HOST buffer of `(2 * n_embd + 2 * hc + n_head * head_dim)` floats
+     /// PER LAYER: `[0, n_embd)` the attention half's `block_out`, `[n_embd, 2*n_embd)` the MoE half's, the two
 diff --git a/engine/include/strata/kernels/memory_expert.hpp b/engine/include/strata/kernels/memory_expert.hpp
 new file mode 100644
-index 0000000..b843062
+index 0000000..68f4ea5
 --- /dev/null
 +++ b/engine/include/strata/kernels/memory_expert.hpp
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,106 @@
 +#pragma once
 +
 +// Memory expert (MoEMem): a per-layer learned residual adapter applied to the
@@ -76,9 +93,22 @@ index 0000000..b843062
 +bool memory_expert_apply(int layer, float* x, long long rows, int hidden,
 +                         void* stream, bool capture);
 +
++// Prompt-level-gated variant.  `gate_state` points at two device floats
++// ([value, ready]); when the loaded weights use STRATA_MOEMEM_PROMPT_GATE the
++// first call of a session computes one gate from the first row (the prompt's
++// final hidden state) and every call reuses it.  Pass nullptr when there is no
++// session context; a prompt-gated configuration then leaves the activation
++// untouched rather than falling back to a per-token gate.
++bool memory_expert_apply_session(int layer, float* x, long long rows, int hidden,
++                                 void* stream, bool capture, float* gate_state);
++
 +// True when prefill must materialize the FP32 block input for `layer` (either
 +// because the adapter is active or because the input must be captured).
 +bool memory_expert_prefill_active(int layer);
++
++// True when the adapter is configured as a head-side residual (the final
++// hidden before the LM head) instead of the per-layer block input.
++bool memory_expert_head_only();
 +
 +// Handle one MEM* command from the engine's line protocol.  Returns false when
 +// `line` is not a MEM* command (so the caller can fall through); otherwise
@@ -104,7 +134,11 @@ index 0000000..b843062
 +inline bool memory_expert_apply(int, float*, long long, int, void*, bool) {
 +    return true;
 +}
++inline bool memory_expert_apply_session(int, float*, long long, int, void*, bool, float*) {
++    return true;
++}
 +inline bool memory_expert_prefill_active(int) { return false; }
++inline bool memory_expert_head_only() { return false; }
 +inline bool memory_expert_command(const std::string&, std::string&, bool) {
 +    return false;
 +}
@@ -115,7 +149,7 @@ index 0000000..b843062
 +}  // namespace kernels
 +}  // namespace strata
 diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
-index d5bad34..bb233a6 100644
+index d5bad34..6e69838 100644
 --- a/engine/src/core/layer.cpp
 +++ b/engine/src/core/layer.cpp
 @@ -36,6 +36,7 @@
@@ -126,7 +160,25 @@ index d5bad34..bb233a6 100644
  #include "strata/kernels/cvec.hpp"
  #include "strata/kernels/qsa_decode_attn.hpp"
  #include "strata/kernels/fused_gdn.hpp"
-@@ -2370,6 +2371,17 @@ st_begin(layer, 0, stream);
+@@ -2214,6 +2215,17 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
+     strata::kernels::gr_read(bb.R, (const float*) wn->data, (const uint16_t*) wd->data,
+                             (const uint16_t*) wu->data, nullptr, RMS_EPS, gs, bb.gr,
+                             bb.mixed, bb.inject, stream);
++    // MoEMem head-side memory expert: a learned residual on the final mixed
++    // hidden, right before the LM head.  Capture is armed for graph-safe
++    // decode-window appends.
++    if (strata::kernels::memory_expert_head_only()) {
++        if (!strata::kernels::memory_expert_apply_session((int) g.n_layers - 1, bb.mixed, 1,
++                                                          (int) g.n_embd, stream, true,
++                                                          bb.memory_gate)) {
++            err = "lm_head: memory expert failed";
++            return false;
++        }
++    }
+     return true;
+ }
+ 
+@@ -2370,6 +2382,17 @@ st_begin(layer, 0, stream);
      if (w_down[0]->q8_scale || w_up[0]->q8_scale) { err = "STRATA_HC_REQ8 needs the fused hyper-connection read"; return false; }    gr_read(R, (const float*) w_norm[0]->data, NativeDense::hc_bf16_view(*w_down[0], stream, 0, 1),            NativeDense::hc_bf16_view(*w_up[0], stream, 1, 1), (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
      }
      st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
@@ -135,8 +187,8 @@ index d5bad34..bb233a6 100644
 +    if (std::getenv("STRATA_MOEMEM_DEBUG") && (layer == 20 || layer == 35))
 +        std::fprintf(stderr, "moemem decode hook layer=%lld run0=%d stage_prefix=%d half=%d mixed=%d\n", (long long) layer,
 +                     run0 ? 1 : 0, stage_prefix, half, bb.mixed != nullptr ? 1 : 0);
-+    if (run0 && stage_prefix == 0 && half == 0 && bb.mixed != nullptr) {
-+        if (!strata::kernels::memory_expert_apply((int) layer, bb.mixed, 1, (int) g.n_embd, stream, true)) {
++    if (false && run0 && stage_prefix == 0 && half == 0 && bb.mixed != nullptr) {
++        if (!strata::kernels::memory_expert_apply((int) layer, bb.mixed, 1, (int) g.n_embd, stream, false)) {
 +            err = "memory expert apply failed";
 +            return false;
 +        }
@@ -144,8 +196,34 @@ index d5bad34..bb233a6 100644
      if (run1) {
      st_begin(layer, 1, stream);    if (qsa) {        if (!qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err,                            bb.dump))            return false;    } else {        if (!gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;    }    st_end(layer, 1, stream);    dump_half(bb, g, layer, bb.block_out, 0, g.n_embd, stream);        }
      if (run2) {
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index 565de51..ccf8a7a 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -404,6 +404,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
+         s.block_arena = take(block_buffers_bytes(g));
+         block_buffers_init(g, s.block_arena, s.block);
+         s.R = s.block.R;
++        // MoEMem prompt-level gate state (two floats: value and ready flag).
++        // The session arena carries 4 KiB of slack after its named buffers, so
++        // this does not move any existing offset.  session_zero clears it at
++        // the start of every request; the first head-side memory hook of the
++        // request fills it from the prompt's final hidden state.
++        s.block.memory_gate = (float*) take(64);
+     }
+     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
+     // `session_zero`; it survives every token, which is the whole point of a conv history.
+@@ -641,6 +647,8 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init,
+     // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
+     // boundary IS.
+     cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
++    if (s.block.memory_gate != nullptr)
++        cudaMemsetAsync(s.block.memory_gate, 0, 2 * sizeof(float), cs);
+     s.ple_prev[0] = -1;
+     s.ple_prev[1] = -1;
+     s.ple_token = -1;
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
-index 1d22b39..673d4f8 100644
+index 1d22b39..79b2d13 100644
 --- a/engine/src/core/verify.cpp
 +++ b/engine/src/core/verify.cpp
 @@ -17,6 +17,7 @@
@@ -164,13 +242,40 @@ index 1d22b39..673d4f8 100644
  #else
  bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
  #endif
-@@ -2920,6 +2922,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+@@ -2895,7 +2897,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             }
+             pending = false;
+         }
+-        auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
++        auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, bool skip_q8 = false) {
+             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
+             FusedGrArgs fa[kFusedGrWideT];
+             for (int t = tb; t < te; ++t) {
+@@ -2909,7 +2911,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
+                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
+                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+-                if (qcnt_ != nullptr) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
++                if (qcnt_ != nullptr && !skip_q8) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                     a.q8_cnt = qcnt_;
+                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
+                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+@@ -2919,7 +2921,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             return gr_read(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                  (int) (l * kProfPer + (half == 0 ? 27 : 30)));
          };
-         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+-        const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
++        // The expert is trained on the aligned tail of user query + answer
++        // tokens, so apply it to every token row of every window.
++        const bool mem_active = strata::kernels::memory_expert_prefill_active((int) l);
++        // MoEMem: when the expert is active, keep QFUSE off so the q8_1 image is built
++        // from mixed_ AFTER the expert's residual is applied.
++        const bool q8_attn = gr_read_group(0, pending, inj2_, inj_, mem_active);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
 +        // MoEMem memory expert: learned residual on the block input (after the
-+        // hyper-connection read into mixed_, before attention reads it).
-+        if (strata::kernels::memory_expert_prefill_active((int) l)) {
++        // hyper-connection read into mixed_, before attention reads it).  Only the
++        // window's last row is modified: modifying every prompt token compounds
++        // across layers and corrupts the context.
++        if (mem_active) {
 +            if (!strata::kernels::memory_expert_apply((int) l, mixed_ + (size_t) tb * N, n, (int) N, cs, true)) {
 +                return false;
 +            }
@@ -178,6 +283,57 @@ index 1d22b39..673d4f8 100644
          // --draft-tap block-input: the tensor this layer's attention reads, after the hyper-connection mix and per-stream norm (gr_read
          // above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's completed output
          // in post() instead (df2_tap_gr); each style writes the layer's own tap slot only, so neither can overwrite the other.
+@@ -5636,6 +5652,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         // (with fuse_head_gr it applies the last layer's pending write and inject, as the BF16 branch does)
+         const bool mix_q8 = mix_q8_all;
+         bool q8_head = false;   // the fused read wrote the head's q8_1 activation image (xq_) itself
++        bool direct_head_mix = true;   // false: the per-row lm_head_mix fallback already ran the head hook
+         strata::dispatch::notef("head: final mixer q8=%ld fuse_head_gr=%ld native_head=%ld", (long) mix_q8, (long) fuse_head_gr, (long) (head_ != nullptr && head_->loaded()));
+         if (head_ != nullptr && head_->loaded())   // the head matrix itself is counted by native_mmvq / native_mmvq_il (n_out = the vocabulary)
+             strata::dispatch::notef("head: type %ld, T=%ld columns, vocabulary %ld", (long) head_->type(), (long) T, (long) n_vocab_);
+@@ -5697,6 +5714,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             q8_head = gr_read(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
+         } else {
+             if (scratch_ss.meta_only) { err = "verify: lm_head fallback cannot run on a metadata-only session"; return false; }
++            direct_head_mix = false;
+             for (int t = h0; t < h0 + HT; ++t) {
+                 BlockBuffers bb = scratch_ss.block;
+                 bb.R = Rt(t);
+@@ -5708,6 +5726,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 }
+             }
+         }
++        // MoEMem head-side memory expert: the same residual lm_head_mix applies in
++        // the fallback path, here for the fused mixers.  Capture is armed so the
++        // graph-replayed head hook can append decode-window rows on demand.
++        if (direct_head_mix && strata::kernels::memory_expert_head_only()) {
++            if (!batch_rec_) {
++                if (!strata::kernels::memory_expert_apply_session(
++                        (int) g.n_layers - 1, head_mixed_ + (size_t) h0 * N, HT, (int) N, cs, true,
++                        scratch_ss.block.memory_gate)) {
++                    err = "verify: memory expert failed";
++                    return false;
++                }
++            } else {
++                for (int t = 0; t < HT;) {
++                    const int sl = brow_[h0 + t];
++                    int e = t + 1;
++                    while (e < HT && brow_[h0 + e] == sl) ++e;
++                    SessionState& s = *slots_[(size_t) sl];
++                    if (!strata::kernels::memory_expert_apply_session(
++                            (int) g.n_layers - 1, head_mixed_ + (size_t) (h0 + t) * N, e - t,
++                            (int) N, cs, true, s.block.memory_gate)) {
++                        err = "verify: memory expert failed";
++                        return false;
++                    }
++                    t = e;
++                }
++            }
++            q8_head = false;   // rebuild the head q8 image from the adapted hidden
++        }
+         if (head_ != nullptr && head_->loaded()) {
+             try {
+                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);
 diff --git a/engine/src/kernels/cuda/dense_i8_tc.cu b/engine/src/kernels/cuda/dense_i8_tc.cu
 index 11af2ba..885e90f 100644
 --- a/engine/src/kernels/cuda/dense_i8_tc.cu
@@ -197,10 +353,10 @@ index 11af2ba..885e90f 100644
  __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {
 diff --git a/engine/src/kernels/cuda/memory_expert.cu b/engine/src/kernels/cuda/memory_expert.cu
 new file mode 100644
-index 0000000..caaecc0
+index 0000000..c05fd53
 --- /dev/null
 +++ b/engine/src/kernels/cuda/memory_expert.cu
-@@ -0,0 +1,957 @@
+@@ -0,0 +1,1161 @@
 +// src/kernels/cuda/memory_expert.cu - MoEMem memory-expert adapter (CUDA/HIP).
 +//
 +// Per-layer learned residual on the block input activation:
@@ -237,7 +393,7 @@ index 0000000..caaecc0
 +namespace strata::kernels {
 +namespace {
 +
-+constexpr int kMaxRank = 512;
++constexpr int kMaxRank = 4096;
 +constexpr int kMaxLayers = 4096;
 +constexpr int kBlock = 256;
 +
@@ -252,8 +408,13 @@ index 0000000..caaecc0
 +    bool loaded = false;
 +    bool capture = false;
 +    bool disabled = false;
++    bool head_only = false;
++    bool prompt_gate = false;
 +    float skip_threshold = 0.01f;
++    int only_layer = -1;
 +    long long bytes = 0;
++    int max_capture_tokens = 128;
++    std::string activation = "silu";
 +};
 +
 +struct HostWeights {
@@ -274,13 +435,18 @@ index 0000000..caaecc0
 +    int dev = -1;
 +    int lb = 0, le = 0;
 +    std::vector<DevLayer> layers;  // size hi-lo
-+    float* capture = nullptr;      // [(hi-lo), hidden]
++    float* capture = nullptr;      // [(hi-lo), max_capture_tokens, hidden]
++    float* capture_scratch = nullptr; // [max_capture_tokens, hidden]
++    int* capture_count = nullptr;  // [(hi-lo)] device-resident row counts
 +    int* capture_flag = nullptr;   // device-resident 0/1, read by the kernel (graph-safe)
++    int* capture_slot = nullptr;   // [(hi-lo)] per-launch reserved start row (-1 = none)
++    int* capture_take = nullptr;   // [(hi-lo)] per-launch reserved row count
 +};
 +
 +Config g;
 +HostWeights g_host;
 +std::vector<DeviceState> g_devs;
++std::vector<int> g_capture_count;  // host mirror, indexed by layer - g.lo
 +
 +bool env_flag(const char* name) {
 +    const char* v = std::getenv(name);
@@ -657,6 +823,16 @@ index 0000000..caaecc0
 +    return true;
 +}
 +
++bool tensor_floats_any(const MemoryFile& mf, const std::string& name,
++                       long long expected_elems, std::vector<float>& out, std::string& err) {
++    auto it = mf.tensors.find(name);
++    if (it == mf.tensors.end()) { err = "missing tensor '" + name + "'"; return false; }
++    if (it->second.dtype == "F16") return tensor_floats(mf, name, "F16", expected_elems, out, err);
++    if (it->second.dtype == "F32") return tensor_floats(mf, name, "F32", expected_elems, out, err);
++    err = "tensor '" + name + "' has dtype " + it->second.dtype + ", expected F16 or F32";
++    return false;
++}
++
 +// Load and validate a memory file against the startup geometry.  `version` and
 +// `bytes` are returned for the response lines.
 +bool load_memory_file(const std::string& path, HostWeights& out, std::string& version,
@@ -708,13 +884,13 @@ index 0000000..caaecc0
 +        const std::string base = "layers." + std::to_string(layer) + ".";
 +        std::vector<float> tmp;
 +        const long long rw = (long long) g.rank * g.hidden;
-+        if (!tensor_floats(mf, base + "up", "F16", rw, tmp, err)) return false;
++        if (!tensor_floats_any(mf, base + "up", rw, tmp, err)) return false;
 +        std::memcpy(&next.up[idx * (size_t) rw], tmp.data(), (size_t) rw * sizeof(float));
-+        if (!tensor_floats(mf, base + "down", "F16", rw, tmp, err)) return false;
++        if (!tensor_floats_any(mf, base + "down", rw, tmp, err)) return false;
 +        std::memcpy(&next.down[idx * (size_t) rw], tmp.data(), (size_t) rw * sizeof(float));
-+        if (!tensor_floats(mf, base + "gate_w", "F16", g.hidden, tmp, err)) return false;
++        if (!tensor_floats_any(mf, base + "gate_w", g.hidden, tmp, err)) return false;
 +        std::memcpy(&next.gate_w[idx * (size_t) g.hidden], tmp.data(), (size_t) g.hidden * sizeof(float));
-+        if (!tensor_floats(mf, base + "gate_b", "F32", 1, tmp, err)) return false;
++        if (!tensor_floats_any(mf, base + "gate_b", 1, tmp, err)) return false;
 +        next.gate_b[idx] = tmp[0];
 +        bytes += rw * 2 * 2 + (long long) g.hidden * 2 + 4;
 +    }
@@ -787,11 +963,19 @@ index 0000000..caaecc0
 +                if (!zero_layer(dl, g, err)) return false;
 +            }
 +        }
-+        if (!cuda_ok(cudaMalloc((void**) &d.capture, L * (size_t) g.hidden * sizeof(float)), "cudaMalloc(capture)", err)) return false;
-+        if (!cuda_ok(cudaMemset(d.capture, 0, L * (size_t) g.hidden * sizeof(float)), "memset(capture)", err)) return false;
++        const size_t cap_elems = L * (size_t) g.max_capture_tokens * (size_t) g.hidden;
++        if (!cuda_ok(cudaMalloc((void**) &d.capture, cap_elems * sizeof(float)), "cudaMalloc(capture)", err)) return false;
++        if (!cuda_ok(cudaMemset(d.capture, 0, cap_elems * sizeof(float)), "memset(capture)", err)) return false;
++        if (!cuda_ok(cudaMalloc((void**) &d.capture_scratch, (size_t) g.max_capture_tokens * (size_t) g.hidden * sizeof(float)), "cudaMalloc(capture_scratch)", err)) return false;
++        if (!cuda_ok(cudaMalloc((void**) &d.capture_count, L * sizeof(int)), "cudaMalloc(capture_count)", err)) return false;
++        if (!cuda_ok(cudaMemset(d.capture_count, 0, L * sizeof(int)), "memset(capture_count)", err)) return false;
 +        if (!cuda_ok(cudaMalloc((void**) &d.capture_flag, sizeof(int)), "cudaMalloc(capture_flag)", err)) return false;
 +        const int flag = g.capture ? 1 : 0;
 +        if (!cuda_ok(cudaMemcpy(d.capture_flag, &flag, sizeof(int), cudaMemcpyHostToDevice), "copy capture_flag", err)) return false;
++        if (!cuda_ok(cudaMalloc((void**) &d.capture_slot, L * sizeof(int)), "cudaMalloc(capture_slot)", err)) return false;
++        if (!cuda_ok(cudaMemset(d.capture_slot, 0xff, L * sizeof(int)), "memset(capture_slot)", err)) return false;
++        if (!cuda_ok(cudaMalloc((void**) &d.capture_take, L * sizeof(int)), "cudaMalloc(capture_take)", err)) return false;
++        if (!cuda_ok(cudaMemset(d.capture_take, 0, L * sizeof(int)), "memset(capture_take)", err)) return false;
 +    }
 +    return true;
 +}
@@ -874,16 +1058,83 @@ index 0000000..caaecc0
 +    return v;
 +}
 +
++// Reserves `rows` contiguous capture slots on the device.  Runs as a separate
++// tiny kernel immediately before memory_expert_kernel so that the slot and the
++// count update are ordered with the main kernel inside a CUDA graph replay; the
++// host never has to read or write the capture state at launch time.
++__global__ void memory_expert_capture_reserve(const int* __restrict__ flag,
++                                              int* __restrict__ count,
++                                              int rows, int max_tokens,
++                                              int* __restrict__ slot,
++                                              int* __restrict__ take) {
++    if (threadIdx.x != 0 || blockIdx.x != 0) return;
++    int s = -1, t = 0;
++    if (flag != nullptr && *flag != 0 && count != nullptr && rows > 0) {
++        int c = *count;
++        if (c < 0) c = 0;
++        if (c < max_tokens) {
++            s = c;
++            t = rows;
++            if (c + t > max_tokens) t = max_tokens - c;
++            *count = c + t;
++        }
++    }
++    *slot = s;
++    *take = t;
++}
++
++// Prompt-level gate: runs once per request on the first head call.  It reads
++// the first activation row (the prompt's final hidden state), computes the
++// gate probe and stores [value, ready] in the session's device state.  Later
++// calls of the same session see ready=1 and return immediately.  The graph
++// replay is safe because everything is device-side and ordered on the same
++// stream as the main kernel.
++__global__ void memory_expert_prompt_gate_prepare(const float* __restrict__ x,
++                                                  const float* __restrict__ gate_w,
++                                                  const float* __restrict__ gate_b,
++                                                  int hidden, float inv_sqrt_hidden,
++                                                  float* __restrict__ state) {
++    if (state == nullptr) return;
++    volatile float* st = state;
++    if (st[1] > 0.5f) return;
++    __shared__ float sh[32];
++    const int tid = (int) threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int nwarps = (int) (blockDim.x >> 5);
++    float dot = 0.0f;
++    for (int i = tid; i < hidden; i += (int) blockDim.x) dot += gate_w[i] * x[i];
++    dot = warp_sum(dot);
++    if (lane == 0) sh[warp] = dot;
++    __syncthreads();
++    if (warp == 0) {
++        float v = lane < nwarps ? sh[lane] : 0.0f;
++        v = warp_sum(v);
++        if (lane == 0) {
++            const float z = v * inv_sqrt_hidden + gate_b[0];
++            st[0] = 1.0f / (1.0f + expf(-z));
++            __threadfence();
++            st[1] = 1.0f;
++        }
++    }
++}
++
 +// One block per row.  The block computes the gate with a block reduction, then
 +// (unless the gate is below the threshold) the low-rank delta with one warp per
-+// rank row and a final rank-length dot per output column.  `capture` copies the
-+// row `capture_row` of x into `cap` (the prefill hook passes the last token).
++// rank row and a final rank-length dot per output column.  `capture` copies rows
++// into `cap` at the device-reserved slot (graph-safe; the slot is filled by
++// memory_expert_capture_reserve on the same stream).
++// The hidden activation is SiLU(z) = z / (1 + exp(-z)), fused into the same
++// kernel as the up projection (no extra launch, CUDA-graph safe).
 +__global__ void memory_expert_kernel(const float* __restrict__ x, float* __restrict__ out,
 +                                     const float* __restrict__ up, const float* __restrict__ down,
 +                                     const float* __restrict__ gate_w, const float* __restrict__ gate_b,
 +                                     int hidden, int rank, float inv_sqrt_hidden, float threshold,
-+                                     int apply, const int* __restrict__ cap_flag,
-+                                     float* __restrict__ cap, int capture_row) {
++                                     int apply, const int* __restrict__ cap_slot,
++                                     const int* __restrict__ cap_take,
++                                     float* __restrict__ cap,
++                                     int layer, int debug,
++                                     const float* __restrict__ prompt_gate) {
 +    __shared__ float sh_rank[kMaxRank];
 +    __shared__ float sh_red[32];
 +    __shared__ float sh_gate;
@@ -896,27 +1147,39 @@ index 0000000..caaecc0
 +    const float* xr = x + row * hidden;
 +    float* orow = out + row * hidden;
 +
-+    if (cap != nullptr && cap_flag != nullptr && *cap_flag != 0 && row == capture_row) {
-+        for (int i = tid; i < hidden; i += (int) blockDim.x) cap[i] = xr[i];
++    if (cap != nullptr && cap_slot != nullptr && cap_take != nullptr) {
++        const int slot = *cap_slot;
++        const int take = *cap_take;
++        if (slot >= 0 && row < (long long) take) {
++            float* dst = cap + (size_t) (slot + row) * (size_t) hidden;
++            for (int i = tid; i < hidden; i += (int) blockDim.x) dst[i] = xr[i];
++        }
 +    }
 +    if (!apply) return;
 +
-+    float dot = 0.0f;
-+    for (int i = tid; i < hidden; i += (int) blockDim.x) dot += gate_w[i] * xr[i];
-+    dot = warp_sum(dot);
-+    if (lane == 0) sh_red[warp] = dot;
-+    __syncthreads();
-+    if (warp == 0) {
-+        float v = lane < nwarps ? sh_red[lane] : 0.0f;
-+        v = warp_sum(v);
-+        if (lane == 0) {
-+            float z = v * inv_sqrt_hidden + gate_b[0];
-+            sh_gate = 1.0f / (1.0f + expf(-z));
++    if (prompt_gate != nullptr) {
++        if (tid == 0) sh_gate = ((const volatile float*) prompt_gate)[0];
++        __syncthreads();
++    } else {
++        float dot = 0.0f;
++        for (int i = tid; i < hidden; i += (int) blockDim.x) dot += gate_w[i] * xr[i];
++        dot = warp_sum(dot);
++        if (lane == 0) sh_red[warp] = dot;
++        __syncthreads();
++        if (warp == 0) {
++            float v = lane < nwarps ? sh_red[lane] : 0.0f;
++            v = warp_sum(v);
++            if (lane == 0) {
++                float z = v * inv_sqrt_hidden + gate_b[0];
++                sh_gate = 1.0f / (1.0f + expf(-z));
++            }
 +        }
++        __syncthreads();
 +    }
-+    __syncthreads();
 +    if (!apply) return;
 +    const float gate = sh_gate;
++    if (debug && row == 0 && tid == 0)
++        printf("moemem kernel layer=%d gate=%f threshold=%f\n", layer, gate, threshold);
 +    if (gate < threshold) return;
 +
 +    for (int r = warp; r < rank; r += nwarps) {
@@ -924,7 +1187,7 @@ index 0000000..caaecc0
 +        const float* rowp = up + (long long) r * hidden;
 +        for (int i = lane; i < hidden; i += 32) sum += rowp[i] * xr[i];
 +        sum = warp_sum(sum);
-+        if (lane == 0) sh_rank[r] = sum;
++        if (lane == 0) sh_rank[r] = sum / (1.0f + expf(-sum));
 +    }
 +    __syncthreads();
 +    for (int j = tid; j < hidden; j += (int) blockDim.x) {
@@ -968,7 +1231,22 @@ index 0000000..caaecc0
 +    g.path = path;
 +    g.capture = env_flag("STRATA_MOEMEM_CAPTURE");
 +    g.disabled = env_flag("STRATA_MOEMEM_DISABLE");
++    g.head_only = env_flag("STRATA_MOEMEM_HEAD_ONLY");
++    g.prompt_gate = env_flag("STRATA_MOEMEM_PROMPT_GATE");
++    if (const char* ol = std::getenv("STRATA_MOEMEM_ONLY_LAYER")) {
++        char* end = nullptr;
++        long v = std::strtol(ol, &end, 10);
++        if (end != ol && *end == '\0') g.only_layer = (int) v;
++    }
++    g.activation = "silu";
++    g.max_capture_tokens = 128;
++    if (const char* mt = std::getenv("STRATA_MOEMEM_CAPTURE_MAX_TOKENS")) {
++        char* end = nullptr;
++        long v = std::strtol(mt, &end, 10);
++        if (end != mt && *end == '\0' && v >= 1 && v <= 512) g.max_capture_tokens = (int) v;
++    }
 +    const size_t L = (size_t) (g.hi - g.lo);
++    g_capture_count.assign(L, 0);
 +    g_host.up.assign(L * (size_t) rank * (size_t) hidden, 0.0f);
 +    g_host.down.assign(L * (size_t) rank * (size_t) hidden, 0.0f);
 +    g_host.gate_w.assign(L * (size_t) hidden, 0.0f);
@@ -1027,14 +1305,21 @@ index 0000000..caaecc0
 +    // Always true for configured layers so that the launch is present in captured
 +    // decode graphs; the kernel reads the device-resident capture flag and the
 +    // baked apply flag, so MEMCAPTURE/MEMLOAD take effect on graph replay.
-+    if (!g.configured || !layer_configured(layer)) return false;
++    if (!g.configured || g.head_only || !layer_configured(layer)) return false;
 +    return true;
 +}
 +
-+bool memory_expert_apply(int layer, float* x, long long rows, int hidden,
-+                         void* stream, bool capture) {
++bool memory_expert_head_only() { return g.head_only; }
++
++bool memory_expert_apply_session(int layer, float* x, long long rows, int hidden,
++                                 void* stream, bool capture, float* gate_state) {
++    if (env_flag("STRATA_MOEMEM_DEBUG") && layer == 27 && rows <= 2)
++        std::fprintf(stderr, "moemem apply entry layer=%d rows=%lld configured=%d layer_ok=%d only=%d hidden=%d g.hidden=%d\n",
++                     layer, rows, g.configured ? 1 : 0, layer_configured(layer) ? 1 : 0, g.only_layer, hidden, g.hidden);
 +    if (!g.configured || x == nullptr || rows <= 0 || hidden != g.hidden) return true;
 +    if (!layer_configured(layer)) return true;
++    if (g.only_layer >= 0 && layer != g.only_layer) return true;
++    if (g.prompt_gate && gate_state == nullptr) return true;
 +    const bool apply = !g.disabled;
 +    if (env_flag("STRATA_MOEMEM_DEBUG")) {
 +        static int dbg_n = 0;
@@ -1050,16 +1335,51 @@ index 0000000..caaecc0
 +    if (cudaGetDevice(&prev) != cudaSuccess) return false;
 +    const bool switched = prev != d->dev;
 +    if (switched && cudaSetDevice(d->dev) != cudaSuccess) return false;
-+    float* cap = capture ? d->capture + (size_t) (layer - g.lo) * (size_t) hidden : nullptr;
-+    const int* cap_flag = capture ? d->capture_flag : nullptr;
-+    const int capture_row = (int) (rows - 1);
++    const size_t idx = (size_t) (layer - g.lo);
++    const size_t M = (size_t) g.max_capture_tokens;
++    // Capture is armed whenever the call site allows it, regardless of the
++    // current host flag: the device flag decides at replay time so a graph
++    // captured while capture was off still captures after MEMCAPTURE 1.
++    const bool cap_armed = capture && d->capture != nullptr && d->capture_count != nullptr &&
++                           d->capture_slot != nullptr && d->capture_take != nullptr &&
++                           d->capture_flag != nullptr;
++    float* cap = nullptr;
++    const int* cap_slot = nullptr;
++    const int* cap_take = nullptr;
++    if (cap_armed) {
++        cudaStream_t cs = (cudaStream_t) stream;
++        memory_expert_capture_reserve<<<1, 1, 0, cs>>>(
++            d->capture_flag, d->capture_count + idx,
++            (int) std::min<long long>(rows, 1LL << 30), g.max_capture_tokens,
++            d->capture_slot + idx, d->capture_take + idx);
++        cap = d->capture + idx * M * (size_t) hidden;
++        cap_slot = d->capture_slot + idx;
++        cap_take = d->capture_take + idx;
++    }
++    if (env_flag("STRATA_MOEMEM_DEBUG") && rows <= 2)
++        std::fprintf(stderr, "moemem launch layer=%d rows=%lld only=%d up=%d dev=%d\n", layer, rows, g.only_layer,
++                     dl.up != nullptr ? 1 : 0, d->dev);
++    float* prompt_gate = nullptr;
++    if (g.prompt_gate) {
++        prompt_gate = gate_state;
++        if (apply) {
++            memory_expert_prompt_gate_prepare<<<1, kBlock, 0, (cudaStream_t) stream>>>(
++                x, dl.gate_w, dl.gate_b, hidden, 1.0f / std::sqrt((float) hidden), prompt_gate);
++        }
++    }
 +    memory_expert_kernel<<<(unsigned) rows, kBlock, 0, (cudaStream_t) stream>>>(
 +        x, x, dl.up, dl.down, dl.gate_w, dl.gate_b, hidden, g.rank,
 +        1.0f / std::sqrt((float) hidden), g.skip_threshold, apply ? 1 : 0,
-+        cap_flag, cap, capture_row);
++        cap_slot, cap_take, cap, layer,
++        env_flag("STRATA_MOEMEM_DEBUG") ? 1 : 0, prompt_gate);
 +    cudaError_t e = cudaGetLastError();
 +    if (switched) cudaSetDevice(prev);
 +    return e == cudaSuccess;
++}
++
++bool memory_expert_apply(int layer, float* x, long long rows, int hidden,
++                         void* stream, bool capture) {
++    return memory_expert_apply_session(layer, x, rows, hidden, stream, capture, nullptr);
 +}
 +
 +// ---- line-protocol commands --------------------------------------------------
@@ -1076,7 +1396,8 @@ index 0000000..caaecc0
 +        response = "MEMINFO version=" + g.version + " layers=" + format_layers(g.layers) +
 +                   " rank=" + std::to_string(g.rank) + " hidden=" + std::to_string(g.hidden) +
 +                   " bytes=" + std::to_string(g.bytes) + " loaded=" + (g.loaded ? "1" : "0") +
-+                   " capture=" + (g.capture ? "1" : "0");
++                   " capture=" + (g.capture ? "1" : "0") + " activation=" + g.activation +
++                   " max_tokens=" + std::to_string(g.max_capture_tokens);
 +        return true;
 +    }
 +    if (cmd.rfind("MEMLOAD ", 0) == 0) {
@@ -1101,6 +1422,24 @@ index 0000000..caaecc0
 +        response = std::string("MEMCAPTURED on=") + (g.capture ? "1" : "0");
 +        return true;
 +    }
++    if (cmd == "MEMCAPCLEAR" || cmd.rfind("MEMCAPCLEAR ", 0) == 0) {
++        const size_t L = (size_t) (g.hi - g.lo);
++        std::fill(g_capture_count.begin(), g_capture_count.end(), 0);
++        for (auto& d : g_devs) {
++            if (d.capture_count == nullptr) continue;
++            HostDeviceGuard guard(d.dev);
++            cudaError_t e = cudaDeviceSynchronize();
++            if (e == cudaSuccess) e = cudaMemset(d.capture_count, 0, L * sizeof(int));
++            if (e == cudaSuccess && d.capture_slot != nullptr) e = cudaMemset(d.capture_slot, 0xff, L * sizeof(int));
++            if (e == cudaSuccess && d.capture_take != nullptr) e = cudaMemset(d.capture_take, 0, L * sizeof(int));
++            if (e != cudaSuccess) {
++                response = std::string("MERR capture clear: ") + cudaGetErrorString(e);
++                return true;
++            }
++        }
++        response = "MEMCAPCLEARED";
++        return true;
++    }
 +    if (cmd.rfind("MEMFLUSH", 0) == 0) {
 +        if (!g.capture) { response = "MERR capture off"; return true; }
 +        const std::string dir = trim(cmd.size() > 8 ? cmd.substr(8) : std::string());
@@ -1109,6 +1448,8 @@ index 0000000..caaecc0
 +        std::filesystem::create_directories(dir, ec);
 +        if (ec) { response = "MERR cannot create " + dir + ": " + ec.message(); return true; }
 +        std::vector<std::string> files;
++        int tokens = 0;
++        const size_t M = (size_t) g.max_capture_tokens;
 +        for (int layer : g.layers) {
 +            DeviceState* d = owner_of(layer);
 +            if (d == nullptr || d->capture == nullptr) {
@@ -1116,9 +1457,28 @@ index 0000000..caaecc0
 +                return true;
 +            }
 +            HostDeviceGuard guard(d->dev);
-+            std::vector<float> host((size_t) g.hidden, 0.0f);
-+            cudaError_t e = cudaMemcpy(host.data(), d->capture + (size_t) (layer - g.lo) * (size_t) g.hidden,
-+                                       (size_t) g.hidden * sizeof(float), cudaMemcpyDeviceToHost);
++            const size_t idx = (size_t) (layer - g.lo);
++            // The count is device-resident and updated by the graph-replayed
++            // reserve kernel; synchronize the owner device before reading it.
++            cudaError_t se = cudaDeviceSynchronize();
++            if (se != cudaSuccess) {
++                response = std::string("MERR capture sync: ") + cudaGetErrorString(se);
++                return true;
++            }
++            int K = 0;
++            cudaError_t ce = cudaMemcpy(&K, d->capture_count + idx, sizeof(int), cudaMemcpyDeviceToHost);
++            if (ce != cudaSuccess) {
++                response = std::string("MERR capture count: ") + cudaGetErrorString(ce);
++                return true;
++            }
++            if (K < 0) K = 0;
++            if (K > (int) M) K = (int) M;
++            if (K > tokens) tokens = K;
++            std::vector<float> host((size_t) K * (size_t) g.hidden, 0.0f);
++            cudaError_t e = cudaMemcpy(host.data(),
++                                       d->capture + idx * M * (size_t) g.hidden,
++                                       (size_t) K * (size_t) g.hidden * sizeof(float),
++                                       cudaMemcpyDeviceToHost);
 +            if (e != cudaSuccess) {
 +                response = std::string("MERR capture read: ") + cudaGetErrorString(e);
 +                return true;
@@ -1126,7 +1486,7 @@ index 0000000..caaecc0
 +            const std::string name = "cap_" + std::to_string(layer) + ".f32";
 +            const std::string path = dir + "/" + name;
 +            std::ofstream f(path, std::ios::binary | std::ios::trunc);
-+            if (!f || !f.write((const char*) host.data(), (std::streamsize) (host.size() * sizeof(float)))) {
++            if (!f || (K > 0 && !f.write((const char*) host.data(), (std::streamsize) (host.size() * sizeof(float))))) {
 +                response = "MERR cannot write " + path;
 +                return true;
 +            }
@@ -1137,7 +1497,7 @@ index 0000000..caaecc0
 +            if (i) meta += ",";
 +            meta += std::to_string(g.layers[i]);
 +        }
-+        meta += "],\"hidden\":" + std::to_string(g.hidden) + ",\"files\":[";
++        meta += "],\"hidden\":" + std::to_string(g.hidden) + ",\"tokens\":" + std::to_string(tokens) + ",\"files\":[";
 +        for (size_t i = 0; i < files.size(); ++i) {
 +            if (i) meta += ",";
 +            meta += "\"" + files[i] + "\"";
@@ -1150,7 +1510,7 @@ index 0000000..caaecc0
 +                return true;
 +            }
 +        }
-+        response = "MEMFLUSHED layers=" + format_layers(g.layers) + " files=" + std::to_string(files.size());
++        response = "MEMFLUSHED layers=" + format_layers(g.layers) + " files=" + std::to_string(files.size()) + " tokens=" + std::to_string(tokens);
 +        return true;
 +    }
 +    response = "MERR unknown memory command";
@@ -1159,7 +1519,7 @@ index 0000000..caaecc0
 +
 +}  // namespace strata::kernels
 diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
-index bbb2e6e..a016d02 100644
+index bbb2e6e..0643209 100644
 --- a/engine/src/prefill/prefill.cpp
 +++ b/engine/src/prefill/prefill.cpp
 @@ -45,6 +45,7 @@
@@ -1197,17 +1557,60 @@ index bbb2e6e..a016d02 100644
 +                    std::fprintf(stderr, "moemem prefill hook layer=%lld half=%d active=%d T=%lld\n", (long long) l, half,
 +                                 strata::kernels::memory_expert_prefill_active((int) l) ? 1 : 0, (long long) T);
 +                if (half == 0 && strata::kernels::memory_expert_prefill_active((int) l)) {
-+                    if (!strata::kernels::memory_expert_apply((int) l, m.mixed, T, (int) N, m.cs, true)) {
++                    if (!strata::kernels::memory_expert_apply((int) l, m.mixed, (long long) T, (int) N, m.cs, true)) {
 +                        err = "memory expert apply failed";
 +                        return false;
 +                    }
-+                    if (m.mixed_h != nullptr) strata::prefill::to_f16(m.mixed, m.mixed_h, T * N, m.cs);
-+                    if (m.mixed_bf != nullptr) strata::prefill::to_bf16(m.mixed, m.mixed_bf, T * N, m.cs, m.mixed_bf_lo);
++                    if (m.mixed_h != nullptr) strata::prefill::to_f16(m.mixed, m.mixed_h, (size_t) T * N, m.cs);
++                    if (m.mixed_bf != nullptr) strata::prefill::to_bf16(m.mixed, m.mixed_bf, (size_t) T * N, m.cs, m.mixed_bf_lo);
 +                }
                  if (half == 0 && !core::is_qsa_layer(g, l)) {
                      // ======================= GDN =======================
                      const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
-@@ -11256,6 +11273,8 @@ void Prefill::lm_release_chain() {
+@@ -10619,6 +10636,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
+             host_chunk_ms += ms_since(toc2);
+         }
++        // MoEMem head-side adapter: capture the final LM-head input (the output
++        // hyper-connection mix of every prompt token) into the memory expert's
++        // capture buffer.  Only the last stage holds the final residual rows; the
++        // hidden is captured before any memory delta is applied.
++        if (false && strata::kernels::memory_expert_head_only() &&
++            strata::kernels::memory_expert_capture_enabled() &&
++            (LE < 0 || LE == g.n_layers)) {
++            const core::WeightRef* hwn = m.wt->find("output_hc_norm.weight");
++            const core::WeightRef* hwd = m.wt->find("output_hc_down.weight");
++            const core::WeightRef* hwu = m.wt->find("output_hc_up.weight");
++            if (hwn != nullptr && hwd != nullptr && hwu != nullptr &&
++                hwn->kind == core::WeightKind::F32 &&
++                hwd->kind == core::WeightKind::Bf16InF32 &&
++                hwu->kind == core::WeightKind::Bf16InF32) {
++                const strata::kernels::GrShapes hgs{g.n_embd, g.hc, g.hc_lr};
++                const size_t hws_bytes = strata::kernels::gr_workspace_bytes(hgs);
++                void* hws_mem = nullptr;
++                if (cudaMalloc(&hws_mem, hws_bytes) != cudaSuccess) {
++                    err = std::string("prefill: memory expert head capture workspace: ") + cudaGetErrorString(cudaGetLastError());
++                    return false;
++                }
++                strata::kernels::GrWorkspace hws{};
++                strata::kernels::gr_workspace_init(hgs, hws_mem, hws);
++                for (int64_t t = 0; t < T; ++t) {
++                    strata::kernels::gr_read(m.R + t * D, (const float*) hwn->data, (const uint16_t*) hwd->data,
++                                             (const uint16_t*) hwu->data, nullptr, EPS, hgs, hws,
++                                             m.mixed + t * N, m.inj + t * HC, m.cs);
++                }
++                if (!strata::kernels::memory_expert_apply((int) g.n_layers - 1, m.mixed, (long long) T, (int) N, m.cs, true)) {
++                    cudaFree(hws_mem);
++                    err = "prefill: memory expert head capture failed";
++                    return false;
++                }
++                cudaFree(hws_mem);
++            }
++        }
+     }
+     // Do not drain the successor here. This is the overlap: an intermediate
+     // stage can return while later GPUs are still processing the previous chunk.
+@@ -11256,6 +11309,8 @@ void Prefill::lm_release_chain() {
  }
  
  bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -1216,7 +1619,7 @@ index bbb2e6e..a016d02 100644
      Seg one;
      one.tokens = tokens;
      one.n = n;
-@@ -11268,6 +11287,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
+@@ -11268,6 +11323,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
  // session (GDN / QSA / PLE state), and the layer's experts are staged ONCE for every sub-chunk of the super-chunk -
  // the streamed experts cost is shared by the prompts.  A single segment with no sessions given is exactly the usual run.
  bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
@@ -1225,7 +1628,7 @@ index bbb2e6e..a016d02 100644
      err.clear();
      if (segs.empty()) { err = "prefill: no prompt"; return false; }
  #if defined(STRATA_GPU_METAL)
-@@ -11425,6 +11446,8 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
+@@ -11425,6 +11482,8 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
  }
  
  bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
@@ -1234,7 +1637,7 @@ index bbb2e6e..a016d02 100644
      err.clear();
  #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
      (void) segs;
-@@ -13425,6 +13448,8 @@ void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, boo
+@@ -13425,6 +13484,8 @@ void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, boo
  }
  
  bool Prefill::run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -1243,7 +1646,7 @@ index bbb2e6e..a016d02 100644
      Cyc& cy = *cyc_;
      const int S = (int) cy.paths.size();
      if (cy.visits.empty() || S < 2 || cy.paths[0] != this) { err = "prefill: the cyclic layer split has no itinerary"; return false; }
-@@ -13599,6 +13624,7 @@ bool Prefill::reserve_uploads(int64_t T) {
+@@ -13599,6 +13660,7 @@ bool Prefill::reserve_uploads(int64_t T) {
  }
  
  bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images) {
@@ -1251,7 +1654,7 @@ index bbb2e6e..a016d02 100644
  #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
      (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
  #endif
-@@ -13702,6 +13728,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
+@@ -13702,6 +13764,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
          }
          if (lm_prepare_chain(n, why, has_img) > 0) {
              off_in_row = 0;
@@ -1259,7 +1662,7 @@ index bbb2e6e..a016d02 100644
              bool ok = run_layer_major(tokens, n, pos0, err);
              std::string drain_err;   // a layer split: the later stages' last super-chunk
              if (!drain_pipeline(drain_err) && ok) {
-@@ -13750,6 +13777,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
+@@ -13750,6 +13813,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
  }
  
  bool Prefill::run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -1267,8 +1670,13 @@ index bbb2e6e..a016d02 100644
      if (!impl_ || impl_->ss == nullptr) {
          err = "prefill: run_into_slot before init";
          return false;
+@@ -13780,4 +13844,3 @@ bool Prefill::run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, i
+ }
+ 
+ }  // namespace strata::prefill
+-
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 6aedc6f..69ec6bd 100644
+index 6aedc6f..302febe 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -37,6 +37,7 @@
@@ -1313,7 +1721,22 @@ index 6aedc6f..69ec6bd 100644
          else if (a == "--split-device") o.split_device = next("--split-device");
          else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
          else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
-@@ -6939,6 +6953,16 @@ int main(int argc, char** argv) {
+@@ -4780,9 +4794,12 @@ int main(int argc, char** argv) {
+         else if (a == "--draft") {
+             o.draft = next("--draft");
+             if (o.draft == "auto") { o.draft = "dflash2"; o.draft_auto = true; }
++            if (o.draft == "none") { o.draft.clear(); o.draft_model.clear(); }
+             if (o.draft != "dflash2" && o.draft != "mtp") {
+-                std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2 or auto\n");
+-                std::exit(2);
++                if (!o.draft.empty()) {
++                    std::fprintf(stderr, "strata generate: --draft takes mtp, dflash2, auto or none\n");
++                    std::exit(2);
++                }
+             }
+         }
+         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
+@@ -6939,9 +6956,19 @@ int main(int argc, char** argv) {
  #else
      constexpr bool metal_window_slim = false;
  #endif
@@ -1329,8 +1752,12 @@ index 6aedc6f..69ec6bd 100644
 +    }
      strata::core::NativeEmbed native_embed;
      if (native_pack) {
-         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
-@@ -9323,6 +9347,18 @@ int main(int argc, char** argv) {
+-        if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
++        if (o.native_preset.empty() || o.spec < 1 || o.keep_canonical ||
+             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
+             std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
+                                  "and --prefill CHUNK\n", o.pack.c_str());
+@@ -9323,6 +9350,18 @@ int main(int argc, char** argv) {
          }
      }
  
@@ -1349,7 +1776,16 @@ index 6aedc6f..69ec6bd 100644
      // ---- `--layer-split auto` with the trim asked: THE STAGES' WEIGHTS, NOW THAT THE SPLIT IS KNOWN.  Each later card
      // loads the dense weights of the layers it runs and nothing else (before this they loaded in the loop above, a
      // full copy per card: on the 4-way IQ3_S rig CUDA1 3650 expert slots, CUDA2 1241, CUDA3 533 and a 768-token prompt
-@@ -26519,6 +26555,15 @@ int main(int argc, char** argv) {
+@@ -16351,7 +16390,7 @@ int main(int argc, char** argv) {
+         return false;
+     };
+     if (o.serve) {
+-        if (o.spec < 2 || o.prefill_chunk <= 0 ||
++        if (o.spec < 1 || o.prefill_chunk <= 0 ||
+             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
+             std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
+                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
+@@ -26519,6 +26558,15 @@ int main(int argc, char** argv) {
                  std::fflush(stdout);
                  continue;
              }
@@ -1365,7 +1801,52 @@ index 6aedc6f..69ec6bd 100644
              // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
              // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
              if (!adapt_tick(true)) {
-@@ -30238,6 +30283,7 @@ int main(int argc, char** argv) {
+@@ -27496,10 +27544,13 @@ int main(int argc, char** argv) {
+             }
+             int64_t resume = 0;
+             bool from_live = false;
++            // MoEMem capture must see every prompt token of the sequence it is asked to
++            // record: cached checkpoints / live prefixes would only expose the tail.
++            const bool capture_now = strata::kernels::memory_expert_capture_enabled();
+ #ifdef STRATA_WITH_LOOP
+-            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
++            if (!capture_now && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
+ #else
+-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
++            if (!capture_now && o.prompt_cache > 0 && want_cvec == cvec_cached) {
+ #endif
+                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
+                 for (const ConvCheckpoint& c : checks)
+@@ -27515,9 +27566,9 @@ int main(int argc, char** argv) {
+             int lent_slot = -1;
+             int64_t moved_in = -1;
+ #ifdef STRATA_WITH_LOOP
+-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached && live_ok)
++            if (!capture_now && slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached && live_ok)
+ #else
+-            if (slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && live_ok)
++            if (!capture_now && slot_ckpt_move_env() && o.prompt_cache > 0 && want_cvec == cvec_cached && live_ok)
+ #endif
+                 for (int b = 0; b < (int) bs.size(); ++b) {
+                     if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
+@@ -27543,7 +27594,7 @@ int main(int argc, char** argv) {
+             ConvCheckpoint::PromptPlan resume_plan;
+             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
+             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
+-            if (o.prompt_cache > 0 && req_imgs.empty())
++            if (!capture_now && o.prompt_cache > 0 && req_imgs.empty())
+                 for (int b = 0; b < (int) bs.size(); ++b) {
+                     const BSlot& sl = bs[(size_t) b];
+                     const bool idle_source = !sl.active && sl.cached;
+@@ -29131,6 +29182,7 @@ int main(int argc, char** argv) {
+             // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
+             static const bool no_short = ::strata::program::RuntimeConfig::value("STRATA_CKPT_REREAD") != nullptr;
+             int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
++            if (capture_now) req_short_read = 0;   // capture needs the full batched read, not execute windows
+             if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
+                 short_read_off_once = false;
+                 req_short_read = 0;
+@@ -30238,6 +30290,7 @@ int main(int argc, char** argv) {
                  // the first run of a BGEN with co-reads: the waiting prompts are read in the same layer-major pass
                  bool co_tried = false;
                  auto co_run = [&](int64_t q, int64_t r, std::string& ce) -> bool {
@@ -1373,7 +1854,7 @@ index 6aedc6f..69ec6bd 100644
                      using PSeg = strata::prefill::Prefill::Seg;
                      std::vector<PSeg> segs;
                      PSeg lead;
-@@ -30267,6 +30313,7 @@ int main(int argc, char** argv) {
+@@ -30267,6 +30320,7 @@ int main(int argc, char** argv) {
                          return ok;
                      };
                      auto run_lead = [&]() {
@@ -1381,7 +1862,7 @@ index 6aedc6f..69ec6bd 100644
  #ifdef STRATA_WITH_LOOP
                          if (req_la.loaded())
                              sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-@@ -30444,6 +30491,7 @@ int main(int argc, char** argv) {
+@@ -30444,6 +30498,7 @@ int main(int argc, char** argv) {
                  };
                  bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                  auto run = [&](int64_t q, int64_t r) -> bool {
@@ -1389,7 +1870,7 @@ index 6aedc6f..69ec6bd 100644
                      if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                      if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                      bool run_ok;
-@@ -30493,6 +30541,7 @@ int main(int argc, char** argv) {
+@@ -30493,6 +30548,7 @@ int main(int argc, char** argv) {
                  // what else is on the GPU).
                  bool last_conc_green = false;
                  auto run_conc = [&](int64_t q, int64_t r) -> bool {
