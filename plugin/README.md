@@ -121,7 +121,7 @@ plugin/
 | `repoDir` | `~/moemem` | trainer 仓库目录（cwd=`<repoDir>/trainer`） |
 | `trainerPython` | `python3` | trainer 可执行文件 |
 | `apiBase` | `http://127.0.0.1:8081` | 本地引擎地址 |
-| `apiKey` | `""` | 引擎鉴权（`Authorization: Bearer <apiKey>`） |
+| `apiKey` | `STRATA_API_KEY` 环境变量（缺省为空） | 引擎鉴权（`Authorization: Bearer <apiKey>`）；未配置时自动回退到 `STRATA_API_KEY` |
 | `model` | `qwen4-35b-a3b-custom-qwen4-35b-a3b-abliterated-ud-iq4-xs` | 写入 job 的模型名 |
 | `engine.config` / `stopScript` / `startScript` / `startTimeoutS` / `memoryLayers` / `memoryRank` | 见 `src/config.js` | 写入 job 的引擎参数 |
 | `frequency.idleMinutes` | `15` | 空闲触发分钟数（1–1440） |

@@ -86,6 +86,7 @@ export class MoememRuntime {
         if (fallback.ok) base = fallback.config;
       }
     }
+    if (!base.apiKey && process.env.STRATA_API_KEY) base.apiKey = process.env.STRATA_API_KEY;
     this.config = base;
     this.configPath = path.join(this.config.stateDir, 'config.json');
 

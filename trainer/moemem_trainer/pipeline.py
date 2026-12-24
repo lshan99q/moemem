@@ -184,7 +184,7 @@ class Pipeline:
             cancel_file = str(self.state_dir / "jobs" / f"{self._safe_id}.cancel")
         self.cancel = cancel_token or Cancellation(cancel_file, install_signals=install_signals)
         self.api_base = str(self.job.get("api_base") or DEFAULT_API_BASE).rstrip("/")
-        self.api_key = str(self.job.get("api_key") or "")
+        self.api_key = str(self.job.get("api_key") or os.environ.get("STRATA_API_KEY", ""))
         self.model = str(self.job.get("model") or DEFAULT_MODEL)
         self.started = self.runtime.monotonic()
         self._strata: StrataLifecycle | None = None

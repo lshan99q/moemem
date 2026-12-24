@@ -313,7 +313,7 @@ window.__ModuleLoader__.load({
 .moemem-btn-primary{background:var(--dsw-alias-brand-primary-new-color,#2563eb);border-color:transparent;color:#fff}
 .moemem-btn-primary:hover:not(:disabled){filter:brightness(1.06);background:var(--dsw-alias-brand-primary-new-color,#2563eb)}
 .moemem-btn-danger{color:#dc2626;border-color:rgba(220,38,38,.4)}
-.moemem-btn-active{background:var(--dsw-alias-state-business-primary,rgba(37,99,235,.12));border-color:var(--dsw-alias-state-business-primary,#2563eb);color:var(--dsw-alias-state-business-primary,#2563eb)}
+.moemem-btn-active{background:rgba(59,130,246,.16);border-color:var(--dsw-alias-state-business-primary,#2563eb);color:var(--dsw-alias-state-business-primary,#60a5fa)}
 .moemem-input,.moemem-select,.moemem-textarea{font:inherit;font-size:12px;color:inherit;background:var(--dsw-specific-input-major,transparent);border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.32));border-radius:8px;padding:6px 8px;min-width:0}
 .moemem-textarea{width:100%;min-height:64px;resize:vertical}
 .moemem-field{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--dsw-alias-label-secondary,#666);min-width:120px}
@@ -321,7 +321,7 @@ window.__ModuleLoader__.load({
 .moemem-tabs{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.2));padding-bottom:8px}
 .moemem-tab{appearance:none;border:none;background:transparent;color:var(--dsw-alias-label-secondary,#666);font:inherit;font-size:12px;padding:6px 10px;border-radius:8px;cursor:pointer}
 .moemem-tab:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1))}
-.moemem-tab-active{background:var(--dsw-alias-state-business-primary,rgba(37,99,235,.12));color:var(--dsw-alias-state-business-primary,#2563eb);font-weight:600}
+.moemem-tab-active{background:rgba(59,130,246,.16);color:var(--dsw-alias-state-business-primary,#60a5fa);font-weight:600}
 .moemem-card{border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.22));border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;background:var(--dsw-alias-bg-layer-1,transparent)}
 .moemem-card-summary{font-size:13px;font-weight:600;line-height:1.45;word-break:break-word}
 .moemem-card-detail{font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#555);white-space:pre-wrap;word-break:break-word;margin:0}
@@ -365,7 +365,8 @@ window.__ModuleLoader__.load({
       let data = null;
       try { data = await res.json(); } catch { data = null; }
       if (!res.ok || (data && data.ok === false)) {
-        const message = (data && (data.error || data.message)) || ('HTTP ' + res.status);
+        const raw = data && (data.error || data.message);
+        const message = errorText(raw) || ('HTTP ' + res.status);
         throw new Error(message);
       }
       return data || {};
@@ -402,6 +403,17 @@ window.__ModuleLoader__.load({
       if (!value) return 'v0';
       const text = String(value);
       return text.startsWith('v') ? text : 'v' + text;
+    }
+
+    function errorText(value) {
+      if (value === null || value === undefined || value === '') return '';
+      if (typeof value === 'string') return value;
+      if (typeof value === 'object') {
+        if (typeof value.message === 'string' && value.message) return value.message;
+        if (typeof value.error === 'string' && value.error) return value.error;
+        try { return JSON.stringify(value); } catch { return String(value); }
+      }
+      return String(value);
     }
 
     function dotColor(state) {
@@ -612,7 +624,7 @@ window.__ModuleLoader__.load({
           setMemories(data.items || []);
           setMemError(null);
         } catch (e) {
-          if (alive.current) setMemError(e && e.message ? e.message : String(e));
+          if (alive.current) setMemError(errorText(e && e.message ? e.message : e));
         } finally {
           if (alive.current && !silent) setMemLoading(false);
         }
@@ -648,7 +660,7 @@ window.__ModuleLoader__.load({
           }
           return true;
         } catch (e) {
-          if (alive.current) notify(t('toast.actionFailed', { message: e && e.message ? e.message : String(e) }), true);
+          if (alive.current) notify(t('toast.actionFailed', { message: errorText(e && e.message ? e.message : e) }), true);
           return false;
         } finally {
           if (alive.current) setBusy(null);
@@ -895,7 +907,7 @@ window.__ModuleLoader__.load({
         }
         if (status && status.lastError) {
           banners.push(h('div', { key: 'lastError', className: 'moemem-banner moemem-banner-error' },
-            h('span', null, t('error.detail') + ': ' + status.lastError)
+            h('span', null, t('error.detail') + ': ' + errorText(status.lastError))
           ));
         }
         if (status && status.configErrors && status.configErrors.length) {
@@ -1146,7 +1158,7 @@ window.__ModuleLoader__.load({
           setError(null);
         } catch (e) {
           if (!alive.current) return;
-          setError(e && e.message ? e.message : String(e));
+          setError(errorText(e && e.message ? e.message : e));
         } finally {
           if (alive.current) setLoading(false);
         }

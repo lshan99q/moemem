@@ -40,6 +40,25 @@ def test_extract_json_object_handles_fences_and_prose() -> None:
         extract_json_object("{broken json")
 
 
+def test_extract_json_object_salvages_truncated_items() -> None:
+    truncated = (
+        '{"items": ['
+        '{"action": "add", "summary": "用户叫小明", "category": "人物与关系"},'
+        '{"action": "add", "summary": "用户养猫", "queries": ["宠物"]},'
+        '{"action": "add", "summary": "被截断的第三'
+    )
+    result = extract_json_object(truncated)
+    assert [item["summary"] for item in result["items"]] == ["用户叫小明", "用户养猫"]
+    assert result["notes"] == ""
+
+    # A half-written object is dropped and the complete one before it survives.
+    partial = '{"items": [{"action": "add", "summary": "ok"}, {"action": "add"'
+    assert extract_json_object(partial)["items"] == [{"action": "add", "summary": "ok"}]
+
+    with pytest.raises(DigestError):
+        extract_json_object('{"items": [{"action": "add"')
+
+
 def test_parse_digest_output_drops_invalid_and_normalizes() -> None:
     text = """```json
     {
@@ -172,6 +191,7 @@ def test_run_digest_posts_expected_request() -> None:
     assert payload["temperature"] == 0.2
     assert payload["max_tokens"] == 2048
     assert payload["stream"] is False
+    assert payload["reasoning_effort"] == "off"
     assert payload["messages"][0]["role"] == "system"
     assert result["items"][0]["summary"] == "用户叫小明"
     assert result["items"][0]["category"] == "人物与关系"

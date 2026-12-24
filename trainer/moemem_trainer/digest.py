@@ -51,6 +51,10 @@ _CATEGORY_ALIASES: dict[str, str] = {
 
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*(.*?)```", re.DOTALL)
 MAX_QUERIES = 5
+# The local Qwen4 model spends completion budget on hidden reasoning; with
+# max_tokens fixed at 2048 that truncated the digest JSON.  Turning reasoning
+# off leaves the whole budget for the answer.
+DIGEST_REASONING_EFFORT = "off"
 
 
 def normalize_category(value: Any) -> str:
@@ -201,11 +205,65 @@ def extract_json_object(text: str) -> Any:
             return json.loads(snippet)
         except json.JSONDecodeError as exc:
             last_error = str(exc)
+            # A response cut off by max_tokens can still contain complete
+            # items before the truncation point.  Keep those instead of
+            # failing the whole consolidation.
+            salvaged = _salvage_items(candidate)
+            if salvaged:
+                LOG.warning(
+                    "digest: recovered %d item(s) from truncated JSON", len(salvaged)
+                )
+                return {"items": salvaged, "notes": ""}
     if last_error:
         raise DigestError(
             f"digest model output does not contain valid JSON: {last_error}"
         )
     raise DigestError("digest model output does not contain a JSON object")
+
+
+def _salvage_items(text: str) -> list[Any]:
+    """Return every complete object in the ``items`` array of ``text``.
+
+    Used when the model's JSON is truncated mid-array.  Only fully balanced
+    top-level item objects are returned; the incomplete tail is dropped.
+    """
+
+    match = re.search(r'"items"\s*:\s*\[', text)
+    if not match:
+        return []
+    items: list[Any] = []
+    depth = 0
+    start: int | None = None
+    in_string = False
+    escaped = False
+    for index in range(match.end(), len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start is not None:
+                    try:
+                        items.append(json.loads(text[start : index + 1]))
+                    except json.JSONDecodeError:
+                        pass
+                    start = None
+        elif ch == "]" and depth == 0:
+            break
+    return items
 
 
 def parse_digest_output(text: str) -> dict[str, Any]:
@@ -337,6 +395,7 @@ def run_digest(
         "temperature": 0.2,
         "max_tokens": 2048,
         "stream": False,
+        "reasoning_effort": DIGEST_REASONING_EFFORT,
     }
     url = net.url_join(api_base, "/v1/chat/completions")
     try:

@@ -39,7 +39,7 @@ export function defaultConfig() {
     repoDir: path.join(home, 'moemem'),
     trainerPython: 'python3',
     apiBase: 'http://127.0.0.1:8081',
-    apiKey: '',
+    apiKey: process.env.STRATA_API_KEY || '',
     model: 'qwen4-35b-a3b-custom-qwen4-35b-a3b-abliterated-ud-iq4-xs',
     engine: {
       config: '/data3/dflash2/config-8081.json',
