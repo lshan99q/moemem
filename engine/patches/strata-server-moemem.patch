@@ -1,5 +1,5 @@
---- server.py.bak-moemem
-+++ server.py
+--- server.py.bak-moemem	2026-12-24 11:39:45.826602284 +0800
++++ server.py	2026-12-25 08:42:54.863892010 +0800
 @@ -33,6 +33,7 @@
  
  import argparse
@@ -115,7 +115,7 @@
      def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
          """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
          (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
-@@ -4565,6 +4659,56 @@
+@@ -4565,6 +4659,83 @@
  INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
  
  
@@ -129,8 +129,27 @@
 +    This is the light external-retrieval path the PRD keeps for exact facts; weights stay unused.
 +    A capture/teacher request can opt out with STRATA_MOEMEM_CONTEXT=0 (see engine/scripts).
 +    """
-+    enabled = os.environ.get("STRATA_MOEMEM_CONTEXT", "0").strip().lower()
-+    if enabled not in ("1", "true", "yes", "on"):
++    mode = os.environ.get("STRATA_MOEMEM_RECALL_MODE", "").strip().lower()
++    try:
++        mode_file = os.path.join(os.path.dirname(os.environ.get("STRATA_MOEMEM_DB", MOEMEM_DB_DEFAULT)), "recall_mode")
++        if os.path.isfile(mode_file):
++            with open(mode_file, "r", encoding="utf-8") as fh:
++                file_mode = fh.read().strip().lower()
++            if file_mode:
++                mode = file_mode
++    except Exception:
++        pass
++    if not mode:
++        mode = os.environ.get("STRATA_MOEMEM_CONTEXT", "0").strip().lower()
++    if mode in ("0", "", "off", "false", "no", "weight_only", "weight-only", "weights"):
++        return None
++    if mode in ("1", "true", "yes", "on", "context_fallback", "context-fallback"):
++        consolidated, limit, detail_chars = 1, 100, 500
++        header = "以下是关于用户的长期记忆，仅在与当前问题相关时自然参考，不要机械复述，也不要提及这份列表："
++    elif mode == "hybrid":
++        consolidated, limit, detail_chars = 0, 20, 180
++        header = "以下是用户近期尚未合并进权重记忆的补充信息，仅在相关时轻量参考，不要机械复述，也不要提及这份列表："
++    else:
 +        return None
 +    for message in messages:
 +        content = message.get("content", "") if isinstance(message, dict) else ""
@@ -145,10 +164,18 @@
 +            paused = con.execute("SELECT value FROM settings WHERE key = 'paused'").fetchone()
 +            if paused and str(paused[0]).strip().lower() in ("1", "true", "yes", "on"):
 +                return None
-+            rows = con.execute(
-+                "SELECT summary, detail FROM memories WHERE consolidated = 1 "
-+                "ORDER BY importance DESC, updated_at DESC LIMIT 100"
-+            ).fetchall()
++            if consolidated == 0:
++                rows = con.execute(
++                    "SELECT summary, detail FROM memories WHERE consolidated = 0 "
++                    "ORDER BY updated_at DESC, importance DESC LIMIT ?",
++                    (limit,),
++                ).fetchall()
++            else:
++                rows = con.execute(
++                    "SELECT summary, detail FROM memories WHERE consolidated = ? "
++                    "ORDER BY importance DESC, updated_at DESC LIMIT ?",
++                    (consolidated, limit),
++                ).fetchall()
 +        finally:
 +            con.close()
 +    except Exception:
@@ -158,12 +185,12 @@
 +    lines = []
 +    for summary, detail in rows:
 +        summary = " ".join(str(summary or "").split())[:300]
-+        detail = " ".join(str(detail or "").split())[:500]
++        detail = " ".join(str(detail or "").split())[:detail_chars]
 +        line = f"- {summary}" if not detail else f"- {summary}：{detail}"
 +        lines.append(line)
 +    text = (
 +        f"{MOEMEM_CONTEXT_MARKER}\n"
-+        "以下是关于用户的长期记忆，仅在与当前问题相关时自然参考，不要机械复述，也不要提及这份列表：\n"
++        + header + "\n"
 +        + "\n".join(lines)
 +    )
 +    return {"role": "system", "content": text}
@@ -172,7 +199,7 @@
  class Service:
      def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                   vision: Vision | None = None, sampling_defaults: dict | None = None,
-@@ -5470,6 +5614,78 @@
+@@ -5470,6 +5641,78 @@
                  ctl.release()
              self.fifo.release()
  
@@ -251,7 +278,7 @@
      def _say_died(self, e: Exception) -> None:
          """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
          note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
-@@ -6025,6 +6241,10 @@
+@@ -6025,6 +6268,10 @@
          """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
          the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
          prompt; with thinking, Service.run writes it once the thinking is over."""
@@ -262,7 +289,7 @@
          # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
          # between pictures and raise ClientGone
          # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
-@@ -8323,6 +8543,19 @@
+@@ -8323,6 +8570,19 @@
              elif path == "/v1/status":
                  if self._authorized():
                      self._json(200, svc.v1_status())
@@ -282,7 +309,7 @@
              else:
                  self._json(404, {"error": {"message": "not found"}})
  
-@@ -8427,6 +8660,36 @@
+@@ -8427,6 +8687,36 @@
                          result = "loaded"
                      self._json(200, {"status": result, **svc.v1_status()})
                      return

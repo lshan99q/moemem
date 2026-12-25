@@ -13,6 +13,34 @@
 
 v2 升级规格与验收记录见 [`docs/V2_UPGRADE_SPEC.md`](docs/V2_UPGRADE_SPEC.md)。
 
+v3 端到端词表级自蒸馏规格见 [`docs/V3_E2E_WEIGHT_SPEC.md`](docs/V3_E2E_WEIGHT_SPEC.md)。
+
+## v3 模块（端到端反向传播权重内化）
+
+- **数据增强**（`trainer/moemem_trainer/augment.py`）：每条记忆合成 24 条（20–30）覆盖
+  direct/colloquial/scenario/correction/cross 五种风格的问法，按 20% 切出 held-out（至少 3–4 条，
+  绝不进入训练集），用在线 Strata `[MoEMem 长期记忆]` System Prompt + `reasoning_effort=off`
+  生成 teacher 回答，并生成 60 条（50–100）通用锚定问答。
+- **Parity Gate**（`trainer/moemem_trainer/parity.py`）：生成 rank=64、层 20–35 的非零
+  `parity_probe.safetensors`，对比 PyTorch 与 Strata 8081 的 top-10 logits 偏移（方向余弦 ≥ 0.70
+  或 Top-5 重合；Top-10 重合 ≥ 80%），强制 `--memory-skip-threshold 0.0`。
+- **端到端蒸馏**（`e2e_model.py` / `e2e_train.py`）：同一份 4-bit 底座复用 teacher/student；
+  teacher 无梯度、带记忆 System Prompt，student 纯裸输入 + 层 20–35 记忆专家前向注入；
+  只对 answer token 计算 `0.5*CE + 0.5*T²*KL(T=2.0)`（pinned 权重 1.5），通用样本用
+  base 的 KL 锚定 + `0.05*mean(Δ_gen²)`；FP32 专家主权重 + FP16 计算、AdamW 5e-4 cosine +
+  10% warmup、wd 0.01、clip 1.0、micro-batch=1/grad-accum=8、早停；导出标准 `moemem-1`
+  （`activation=silu`、`trainer=e2e-v3`），兼容 `MEMLOAD` / `/v1/memory/reload`。
+- **pipeline 分支**：job 设置 `settings.trainer="e2e-v3"`（插件默认写入）时走
+  augment → E2E 训练 → 重启 Strata → 热加载 → post-train eval（`moemem_context:false` 盲测）；
+  默认仍保留原 v2 流程与零权重/上下文兜底。
+- **插件召回模式**：`recallMode = weight_only | hybrid | context_fallback`；面板可切换。
+  `context_fallback` 写入/加载零权重快照并只走上下文注入；`hybrid` 仅轻量注入未入权
+  （`consolidated=0`）记忆；`weight_only` 完全关闭上下文。训练 held-out < 70% 时自动保留
+  上一版健康快照、拒绝合并并在面板告警。
+- **实测边界**：本机当前无 HF safetensors 4-bit 底座（`/data2/moemem-hf-base` 不存在，双 V100
+  显存由生产 Strata 占用），因此 35B 真机 parity/训练/盲测尚未在本机跑完；新增模块、pipeline
+  分支、插件门禁与引擎/服务端补丁均通过单测与 mock 验证，真机命令与路径已就绪。
+
 ## 记忆召回路径（当前生产配置）
 
 2026-12-25 的真机对比实验表明：低秩 SiLU 记忆专家即使做了 teacher-forcing 多 token 对齐，
@@ -76,7 +104,7 @@ curl -s http://127.0.0.1:8081/v1/memory/status
 
 ```bash
 cd /home/lshan/moemem/trainer
-python3 -m pytest -q          # 64 tests
+python3 -m pytest -q          # 77 tests
 PYTHONPATH=/home/lshan/moemem/trainer python3 -m moemem_trainer.pipeline --job /path/job.json
 ```
 
@@ -87,7 +115,7 @@ Job JSON 见 `docs/CONTRACT.md` §3.1；模式 `digest` / `train` / `full`。训
 
 ```bash
 cd /home/lshan/moemem/plugin
-node --test                   # 53 tests
+node --test                   # 58 tests
 ```
 
 安装到 web profile（二选一）：
@@ -103,10 +131,10 @@ node --test                   # 53 tests
 安装后刷新 DSH Web GUI，输入框 dock 会出现记忆状态图标，点击打开面板。HTTP API 位于
 `/api/moemem/*`（仅 owner 会话 + 同源）。详见 `plugin/README.md`。
 
-## 实测记录（2026-12-24/25）
+## 实测记录（2026-12-25）
 
-- `plugin`：`node --test` 53 tests，全通过。
-- `trainer`：`python3 -m pytest -q` 64 passed。
+- `plugin`：`node --test` 58 tests，全通过（含召回模式、坏权重保护、零权重切换）。
+- `trainer`：`python3 -m pytest -q` 77 passed（含 v3 parity/augment/e2e 训练与后验评估）。
 - 引擎：`ninja strata` 构建成功（sm_70）；`verify`/`prefill`/`decode` 三条路径均挂接 memory expert；
   `MEMCAPTURE`/`MEMCAPCLEAR` 可用；`/v1/memory/reload` 引擎侧约 108ms。
 - 当前生产配置：引擎加载 `zero-prod-0.1`（20–35 层 rank 64 零权重）；server 开启

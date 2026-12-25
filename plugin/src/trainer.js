@@ -12,6 +12,7 @@ import { ApiError } from './errors.js';
 export const JOB_MODES = ['digest', 'train', 'full'];
 export const DEFAULT_REPLAY_K = 10;
 export const DEFAULT_JOB_SETTINGS = {
+  trainer: 'e2e-v3',
   generic_ratio: 0.2,
   epochs: 80,
   learning_rate: 0.001,
@@ -53,6 +54,7 @@ export function jobEngine(config) {
 export function jobSettings(config) {
   const train = config.train && typeof config.train === 'object' ? config.train : {};
   return {
+    trainer: train.trainer ?? DEFAULT_JOB_SETTINGS.trainer,
     generic_ratio: Number(config.genericRatio ?? DEFAULT_JOB_SETTINGS.generic_ratio),
     epochs: train.epochs ?? DEFAULT_JOB_SETTINGS.epochs,
     learning_rate: train.learningRate ?? DEFAULT_JOB_SETTINGS.learning_rate,
@@ -160,6 +162,8 @@ export function buildJob(config, ledger, { jobId = newJobId(), mode = 'full', no
     }
     const targetVersion = version || ledger.nextVersion();
     job.train = {
+      trainer: job.settings.trainer,
+      ...(config.modelPath ? { model_path: config.modelPath } : {}),
       memories,
       replay_k: config.replayK ?? DEFAULT_REPLAY_K,
       generic_prompts: Array.isArray(config.genericPrompts) ? config.genericPrompts : [],

@@ -134,7 +134,14 @@ class MemoryExpert(nn.Module):
     SiLU-activated hidden state.
     """
 
-    def __init__(self, config: MemoryExpertConfig, *, dtype: torch.dtype = torch.float32):
+    def __init__(
+        self,
+        config: MemoryExpertConfig,
+        *,
+        dtype: torch.dtype = torch.float32,
+        gate_b_init: float = -2.0,
+        up_init: str = "normal",
+    ):
         super().__init__()
         self.config = config
         self.dtype = dtype
@@ -142,12 +149,18 @@ class MemoryExpert(nn.Module):
         self.up = nn.Parameter(
             torch.empty(num_layers, config.rank, config.hidden, dtype=dtype)
         )
-        nn.init.normal_(self.up, mean=0.0, std=1.0 / math.sqrt(config.hidden))
+        if up_init == "kaiming":
+            # Kaiming normal with fan_in = hidden, matching the SiLU input.
+            nn.init.kaiming_normal_(self.up, a=0.0, mode="fan_in", nonlinearity="relu")
+        elif up_init == "normal":
+            nn.init.normal_(self.up, mean=0.0, std=1.0 / math.sqrt(config.hidden))
+        else:
+            raise ValueError(f"unsupported up_init: {up_init!r}")
         self.down = nn.Parameter(
             torch.zeros(num_layers, config.hidden, config.rank, dtype=dtype)
         )
         self.gate_w = nn.Parameter(torch.zeros(num_layers, config.hidden, dtype=dtype))
-        self.gate_b = nn.Parameter(torch.full((num_layers,), -2.0, dtype=dtype))
+        self.gate_b = nn.Parameter(torch.full((num_layers,), float(gate_b_init), dtype=dtype))
         self._layer_pos = {layer: idx for idx, layer in enumerate(config.layers)}
 
     # -- helpers ---------------------------------------------------------

@@ -18,6 +18,10 @@ PyTorch 训练（train）以及由 plugin 调用的 `pipeline` CLI。接口契�
 | `moemem_trainer/cancel.py` | SIGINT/SIGTERM 标志 + `cancel_file` 轮询 |
 | `moemem_trainer/net.py` / `proc.py` / `runtime.py` | 标准库 HTTP、脚本执行（超时/分离启动）、可注入运行时（测试用 fake runtime） |
 | `moemem_trainer/errors.py` | 统一异常类型 |
+| `moemem_trainer/augment.py` | v3 多视角问法合成（5 风格、20–30 条/记忆）、20% held-out 切分、teacher 回答、50–100 通用锚定 |
+| `moemem_trainer/parity.py` | v3 Parity Gate：非零 probe safetensors、PyTorch/Strata 8081 top-10 logits 偏移对比、skip_threshold=0 校验 |
+| `moemem_trainer/e2e_model.py` | v3 旁挂专家（FP32 主权重、gate_b=0、Kaiming up、down 零初始化）、前向注入 hook、early-layer no_grad、top-K KL |
+| `moemem_trainer/e2e_train.py` | v3 词表级上下文自蒸馏：CE+KL(T=2)、通用 KL+Δ² 惩罚、AdamW/cosine/早停/断点、post-train HTTP 盲测 |
 
 ## 安装
 
@@ -48,10 +52,25 @@ python3 -m moemem_trainer.pipeline --job /path/to/job.json
 
 ```bash
 cd /home/lshan/moemem/trainer
-python3 -m pytest -q
+python3 -m pytest -q    # 77 passed
 ```
 
 测试全部 mock HTTP/子进程，强制 CPU（`tests/conftest.py` 关闭 CUDA），约 5 秒完成。
+
+## v3 端到端训练入口
+
+```bash
+# job.settings.trainer = "e2e-v3"（或 job.train.trainer）
+python3 -m moemem_trainer.pipeline --job /path/to/job.json
+# 单独脚本（均需要可用模型/服务端）
+python3 -m moemem_trainer.parity --model-path /data2/moemem-hf-base --base-url http://127.0.0.1:8081
+python3 -m moemem_trainer.augment --memories /path/to/job.json --output-dir /path/to/out
+```
+
+真机训练依赖 `/home/lshan/.venv-moemem-v100`（torch 2.6.0+cu124，sm_70）与
+`/data2/moemem-hf-base`（4-bit HF safetensors 底座）；默认路径可由 `MOEMEM_MODEL_PATH` 或
+`job.train.model_path` 覆盖。权重导出仍是 `moemem-1`，metadata 含 `activation=silu`、
+`trainer=e2e-v3`。
 
 ## 约定与偏差
 

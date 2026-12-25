@@ -371,6 +371,218 @@ class Pipeline:
 
     # -- train ------------------------------------------------------------
 
+    # -- v3 end-to-end train ---------------------------------------------
+
+    def _run_e2e_train_phase(
+        self,
+        memories: list[Mapping[str, Any]],
+        train_job: Mapping[str, Any],
+        settings_raw: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        from . import augment
+        from .e2e_model import build_e2e_model
+        from .e2e_train import E2ETrainSettings, E2ETrainer, post_train_eval_http
+
+        job = self.job
+        engine = dict(DEFAULT_ENGINE)
+        raw_engine = job.get("engine")
+        if isinstance(raw_engine, Mapping):
+            for key, value in raw_engine.items():
+                if value is not None:
+                    engine[key] = value
+        settings = E2ETrainSettings.from_job(
+            settings_raw, engine=engine, train=train_job
+        )
+        if not settings.model_path:
+            settings.model_path = str(
+                train_job.get("model_path")
+                or os.environ.get("MOEMEM_MODEL_PATH")
+                or "/data2/moemem-hf-base"
+            )
+        if not settings.base_model:
+            settings.base_model = str(engine.get("base_model") or self.model)
+        stop_script = str(engine["stop_script"])
+        start_script = str(engine["start_script"])
+        start_timeout_s = _as_float(engine.get("start_timeout_s"), 600.0)
+        version = str(train_job.get("version") or settings.version or "v1")
+        output_path = Path(
+            str(train_job.get("output") or (self.state_dir / "memory.safetensors"))
+        ).expanduser()
+        checkpoint_path = Path(
+            str(train_job.get("checkpoint") or (self.state_dir / "checkpoint.safetensors"))
+        ).expanduser()
+        capture_root = self.state_dir / "capture" / self._safe_id
+        capture_root.mkdir(parents=True, exist_ok=True)
+        self._capture_root = capture_root
+        self._output_path = output_path
+        self._checkpoint_path = checkpoint_path
+
+        strata = StrataLifecycle(
+            self.runtime,
+            stop_script=stop_script,
+            start_script=start_script,
+            api_base=self.api_base,
+            api_key=self.api_key,
+            start_timeout_s=start_timeout_s,
+            cancel_check=self.cancel.is_cancelled,
+            log_dir=capture_root,
+        )
+        self._strata = strata
+        self._raise_if_cancelled("cancelled before starting Strata")
+        self._emit_progress("augment", 0.0, "starting Strata in normal mode for v3 augmentation")
+        strata.start_normal(wait=True)
+        self._raise_if_cancelled("cancelled after starting Strata")
+
+        chat_fn = augment.make_http_chat_fn(
+            self.api_base, self.api_key, model=self.model
+        )
+        dataset_dir = capture_root / "augmented"
+        prebuilt = str(train_job.get("augmented_dataset") or "").strip()
+        if prebuilt:
+            dataset_dir = Path(prebuilt).expanduser()
+            train_rows = augment.read_jsonl(dataset_dir / "train.jsonl")
+            heldout_path = dataset_dir / "heldout_val.jsonl"
+            heldout_rows = augment.read_jsonl(heldout_path) if heldout_path.exists() else []
+            generic_train = dataset_dir / "generic_train.jsonl"
+            generic_rows = augment.read_jsonl(generic_train) if generic_train.exists() else []
+        else:
+            def on_augment(phase: str, done: int, total: int, message: str) -> None:
+                self._raise_if_cancelled("cancelled during v3 augmentation")
+                frac = (done / max(1, total)) if total else 0.0
+                self._emit_progress("augment", 0.05 + 0.30 * frac, message)
+
+            raw_generic = train_job.get("generic_prompts")
+            generic_prompts = raw_generic if isinstance(raw_generic, list) else None
+            dataset = augment.build_augmented_dataset(
+                chat_fn,
+                memories,
+                queries_per_memory=int(settings.queries_per_memory),
+                heldout_ratio=float(settings.heldout_ratio),
+                generic_prompts=generic_prompts,
+                generic_count=int(settings.generic_count),
+                seed=int(settings.seed),
+                on_progress=on_augment,
+            )
+            augment.save_augmented_dataset(dataset_dir, dataset)
+            train_rows = list(dataset["train"])
+            heldout_rows = list(dataset["heldout"])
+            generic_rows = list(dataset["generic"])
+        self._raise_if_cancelled("cancelled after v3 augmentation")
+
+        model_path = str(settings.model_path)
+        if not Path(model_path).expanduser().exists():
+            raise PipelineError(
+                f"v3 base model path does not exist: {model_path} "
+                "(set job.train.model_path or MOEMEM_MODEL_PATH)"
+            )
+        self._emit_progress("load", 0.35, f"loading 4-bit base model {model_path}")
+        student, tokenizer, config = build_e2e_model(
+            model_path,
+            layers=settings.layers,
+            rank=int(settings.rank),
+            base_model=settings.base_model,
+            version=version,
+            device_map=settings.device_map,
+            load_in_4bit=bool(settings.load_in_4bit),
+            gate_b_init=float(settings.gate_b_init),
+        )
+        self._raise_if_cancelled("cancelled after loading base model")
+
+        trainer = E2ETrainer(student, tokenizer, settings)
+
+        def on_train(progress: Any) -> None:
+            frac = (int(progress.epoch) - 1 + 0.5) / max(1, int(progress.epochs))
+            extra = ""
+            if progress.heldout_accuracy is not None:
+                extra = f" heldout={progress.heldout_accuracy:.3f}"
+            self._emit_progress(
+                "train",
+                0.40 + 0.50 * min(1.0, max(0.0, frac)),
+                f"epoch {progress.epoch}/{progress.epochs} step {progress.step}/{progress.total_steps} "
+                f"loss={progress.loss:.5f}{extra}",
+            )
+
+        outcome = trainer.train(
+            train_rows,
+            heldout_rows,
+            output_path=output_path,
+            checkpoint_path=checkpoint_path,
+            version=version,
+            cancel_check=self.cancel.is_cancelled,
+            progress_callback=on_train,
+        )
+        self._raise_if_cancelled("cancelled after v3 training")
+        self._emit_progress("reload", 0.92, f"reloading v3 weights from {output_path}")
+        reloaded, reload_error = self._reload_weights(output_path)
+        if not reloaded:
+            self.runtime.log_error(
+                f"v3 memory reload failed after training: {reload_error}"
+            )
+            raise PipelineError(
+                f"v3 memory reload failed after training: {reload_error}"
+            )
+
+        memory_terms: list[str] = []
+        for memory in memories:
+            for key in ("summary", "detail", "category"):
+                value = str(memory.get(key) or "").strip()
+                if len(value) >= 4:
+                    memory_terms.append(value)
+        self._emit_progress("eval", 0.95, "running blind held-out evaluation via Strata")
+        threshold = 0.80
+        post_eval = post_train_eval_http(
+            chat_fn,
+            heldout_rows,
+            generic_rows,
+            threshold=threshold,
+            max_tokens=128,
+            memory_terms=memory_terms[:16],
+        )
+        passed = bool(post_eval.get("passed"))
+        warning = None
+        if not passed:
+            warning = (
+                "post-train heldout accuracy "
+                f"{post_eval.get('heldout_accuracy', 0.0):.3f} below {threshold:.2f} "
+                f"(generic_ok={post_eval.get('generic_ok')})"
+            )
+            self.runtime.log_warning(warning)
+        try:
+            size_bytes = int(output_path.stat().st_size)
+        except OSError:
+            size_bytes = 0
+        metrics = dict(outcome.metrics)
+        metrics["heldout_accuracy"] = float(post_eval.get("heldout_accuracy", 0.0))
+        metrics["generic_accuracy"] = float(post_eval.get("generic_accuracy", 1.0))
+        metrics["post_train_passed"] = passed
+        trained_ids = sorted({str(m.get("id")) for m in memories if m.get("id")})
+        fields: dict[str, Any] = {
+            "trainer": "e2e-v3",
+            "output": str(output_path.resolve()),
+            "version": version,
+            "bytes": size_bytes,
+            "layers": format_layers_range(config.layers),
+            "rank": int(config.rank),
+            "trained_memory_ids": trained_ids,
+            "metrics": metrics,
+            "reloaded": True,
+            "elapsed_s": round(self._elapsed(), 3),
+            "dataset": str(dataset_dir.resolve()),
+            "post_eval": post_eval,
+            "passed": passed,
+            "threshold": threshold,
+            "epochs": int(outcome.epochs),
+            "epochs_run": int(outcome.epochs_run),
+            "checkpoint": str(outcome.checkpoint),
+        }
+        if outcome.resumed:
+            fields["resumed"] = True
+        if warning:
+            fields["warning"] = warning
+        if reload_error:
+            fields["reload_error"] = reload_error
+        return fields
+
     def _run_train_phase(self) -> dict[str, Any]:
         job = self.job
         train_job = job.get("train")
@@ -397,6 +609,11 @@ class Pipeline:
         job_settings = job.get("settings")
         if isinstance(job_settings, Mapping):
             settings_raw.update(job_settings)
+        trainer_mode = str(
+            train_job.get("trainer") or settings_raw.get("trainer") or ""
+        ).strip().lower()
+        if trainer_mode == "e2e-v3":
+            return self._run_e2e_train_phase(memories, train_job, settings_raw)
         settings = TrainSettings.from_job(settings_raw)
         max_queries = _as_int(settings_raw.get("max_queries_per_memory"), 3)
         max_generic_prompts = _as_int(settings_raw.get("max_generic_prompts"), 24)

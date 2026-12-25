@@ -128,6 +128,8 @@ plugin/
 | `frequency.scheduled` | `off` | `off` / `1h` / `6h` / `12h` / `daily` |
 | `frequency.scheduledTime` | `03:00` | daily 触发时间（HH:MM） |
 | `writeMode` | `auto` | `auto` / `mixed` / `confirm` |
+| `recallMode` | `context_fallback` | `weight_only`（纯权重、关闭上下文）/ `hybrid`（入权权重 + 仅未入权轻量注入）/ `context_fallback`（零权重 + 上下文兜底）；写入 `<stateDir>/recall_mode` 并同步切换加载权重 |
+| `modelPath` | `MOEMEM_MODEL_PATH` 或空 | 可选，v3 job 的 HF 4-bit 底座路径（写入 `job.train.model_path`） |
 | `genericRatio` | `0.2` | 训练通用样本比例（0–1） |
 | `captureEnabled` | `true` | 是否采集对话 |
 | `autoReload` | `true` | 训练/导入/回滚后是否自动 reload 引擎 |
@@ -137,7 +139,7 @@ plugin/
 | `maxTurnChars` | `4000` | 单条采集文本上限 |
 | `maxTurnsPerDigest` | `500` | 每次整理最多消费的未采集轮次 |
 | `maxStoredTurns` | `5000` | `pending_turns` 上限（清理已采集的旧轮次） |
-| `train.epochs` / `learningRate` / `maxGenericPrompts` / `maxQueriesPerMemory` / `resume` | `60` / `0.001` / `24` / `3` / `false` | 写入 job 的训练参数 |
+| `train.epochs` / `learningRate` / `maxGenericPrompts` / `maxQueriesPerMemory` / `resume` | `60` / `0.001` / `24` / `3` / `false` | 写入 job 的训练参数（v3 默认 `trainer=e2e-v3`） |
 
 `backup.enabled` 为测试/扩展兼容字段，默认不参与校验；备份开关以 `backup.daily` 与手动调用为准。
 
@@ -172,12 +174,16 @@ plugin/
 
 ```bash
 cd /home/lshan/moemem/plugin
-node --test          # 53 tests, 全部通过
+node --test          # 58 tests, 全部通过
 node --check src/client.js
 node -e "JSON.parse(require('fs').readFileSync('package.json'))"
 ```
 
 覆盖：账本 CRUD、digest 三种写入模式与历史、采集过滤（无痕/暂停/空/工具/超长）、调度器空闲/定时/冷却/安静窗口（可注入时钟）、job 构建/解析/spawn（假 trainer 脚本：成功/失败/无结果/取消）、HTTP 路由与适配器（鉴权、跨域、415/400/413、CRUD、动作、快照导入导出回滚、备份、端到端整理）、safetensors/账本校验、备份轮转。
+
+v3 追加：`recallMode` 配置/校验/面板切换、`recall_mode` 文件同步、`context_fallback` 零权重
+`zero_memory.safetensors` 生成与切换、held-out < 70% 时保留上一版健康快照并告警（不合并、
+`train_rejected` 事件）、健康但带 warning 的结果透传面板。
 
 **验证记录**（2026-12-24，本机 Node v24.21.0）：
 - `node --test`：41 pass / 0 fail（约 1.2s）。

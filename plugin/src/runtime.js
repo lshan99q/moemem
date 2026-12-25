@@ -17,7 +17,7 @@ import { fetchEngineStatus, reloadEngine } from './engine.js';
 import {
   createBackup, maybeDailyBackup, normalizeBackupSettings, validateBackupSettings, listBackups,
 } from './backup.js';
-import { parseSafetensors, validateLedgerExport, MOEMEM_FORMAT } from './safetensors.js';
+import { parseSafetensors, validateLedgerExport, MOEMEM_FORMAT, zeroSafetensorsFile } from './safetensors.js';
 
 function toIsoOrNull(ms) {
   return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
@@ -67,6 +67,7 @@ export class MoememRuntime {
     this.pipelineActive = false;
     this.activePipeline = null;
     this.lastError = null;
+    this.lastWarning = null;
     this.engineStatus = null;
     this.backupTimer = null;
 
@@ -101,6 +102,8 @@ export class MoememRuntime {
     const sessions = this.ledger.getSetting('incognitoSessions', []);
     this.incognitoSessions = new Set(Array.isArray(sessions) ? sessions.map(String) : []);
     this.lastError = this.ledger.getSetting('lastError', null);
+    this.lastWarning = this.ledger.getSetting('lastWarning', null);
+    this._writeRecallMode(this.config.recallMode);
 
     this.trainer = new TrainerRunner({
       getConfig: () => this.config,
@@ -263,6 +266,8 @@ export class MoememRuntime {
       },
       frequency: config.frequency,
       writeMode: config.writeMode,
+      recallMode: config.recallMode || 'context_fallback',
+      warning: this.lastWarning,
       lastConsolidation: this.ledger.getSetting('lastDigestAt', null),
       nextIdleAt: toIsoOrNull(this.scheduler.nextIdleAt(now)),
       nextScheduledAt: toIsoOrNull(this.scheduler.nextScheduledAt(now)),
@@ -448,7 +453,7 @@ export class MoememRuntime {
       const trainedIds = Array.isArray(result.trained_memory_ids)
         ? result.trained_memory_ids.filter((id) => typeof id === 'string')
         : fallbackIds;
-      const finalized = this._finalizeTrain(res, trainedIds);
+      const finalized = await this._finalizeTrain(res, trainedIds);
       return { ok: true, ...finalized };
     } catch (error) {
       this._setError('train_finalize', error.message, { jobId: res.jobId });
@@ -456,11 +461,61 @@ export class MoememRuntime {
     }
   }
 
-  _finalizeTrain(res, trainedIds) {
+  async _finalizeTrain(res, trainedIds) {
     const now = this.now();
     const stateDir = this.config.stateDir;
     const result = res.result || {};
+    const metrics = result.metrics && typeof result.metrics === 'object' ? result.metrics : {};
     const version = /^v\d+$/.test(String(result.version ?? '')) ? String(result.version) : this.ledger.nextVersion();
+    const accuracy = Number(metrics.heldout_accuracy);
+    const hasAccuracy = metrics.heldout_accuracy !== null && metrics.heldout_accuracy !== undefined && Number.isFinite(accuracy);
+    const badWeightThreshold = 0.70;
+    if (hasAccuracy && accuracy < badWeightThreshold) {
+      const memoryPath = path.join(stateDir, 'memory.safetensors');
+      const previous = this.ledger.listSnapshots()[0] || null;
+      let restoredVersion = null;
+      let restored = false;
+      if (previous) {
+        const source = previous.path && fs.existsSync(previous.path)
+          ? previous.path
+          : path.join(stateDir, 'snapshots', `${previous.version}.safetensors`);
+        if (fs.existsSync(source)) {
+          fs.copyFileSync(source, memoryPath);
+          restored = true;
+          restoredVersion = previous.version;
+        }
+      }
+      let reloaded = false;
+      let reloadError = null;
+      if (restored) {
+        try {
+          await reloadEngine(this.config, { path: memoryPath, fetchImpl: this.fetchImpl, timeoutMs: 15000 });
+          reloaded = true;
+        } catch (error) {
+          reloadError = error.message;
+        }
+      }
+      const pct = (accuracy * 100).toFixed(1);
+      const warning = restored
+        ? `rejected trained weights ${version}: heldout accuracy ${pct}% is below ${Math.round(badWeightThreshold * 100)}%; kept previous healthy ${restoredVersion}`
+        : `rejected trained weights ${version}: heldout accuracy ${pct}% is below ${Math.round(badWeightThreshold * 100)}%; no previous healthy snapshot available`;
+      this.lastWarning = warning;
+      this.ledger.setSetting('lastWarning', warning);
+      this.ledger.setSetting('lastJobResult', {
+        ok: false, stage: 'train_rejected', at: nowIso(now), jobId: res.jobId, version,
+        accuracy, threshold: badWeightThreshold, restoredVersion, restored, reloaded, warning,
+      });
+      this.ledger.addEvent('train_rejected', {
+        jobId: res.jobId, version, accuracy, threshold: badWeightThreshold,
+        restoredVersion, restored, reloaded, reloadError, warning,
+      }, { now });
+      this.logger?.warn?.(`[moemem] ${warning}`);
+      return {
+        ok: false, rejected: true, badWeights: true, stage: 'train_rejected',
+        error: warning, warning, version, restoredVersion, restored, reloaded, reloadError,
+        metrics, jobId: res.jobId,
+      };
+    }
     const output = typeof result.output === 'string' && result.output ? result.output : path.join(stateDir, 'memory.safetensors');
     const snapshotDir = path.join(stateDir, 'snapshots');
     fs.mkdirSync(snapshotDir, { recursive: true });
@@ -479,6 +534,9 @@ export class MoememRuntime {
     this.ledger.setMemoriesVersion(trainedIds, version, { now });
     const ledgerExport = this.ledger.exportLedger(version, { now });
     fs.writeFileSync(path.join(snapshotDir, `${version}.json`), `${JSON.stringify(ledgerExport, null, 2)}\n`);
+    const warning = typeof result.warning === 'string' && result.warning
+      ? result.warning
+      : (result.passed === false ? 'post-train heldout evaluation passed below threshold' : null);
     this.ledger.insertSnapshot({
       version,
       path: snapshotPath,
@@ -489,14 +547,67 @@ export class MoememRuntime {
       ledger: ledgerExport,
     }, { now });
     this._clearError();
+    this.lastWarning = warning;
+    this.ledger.setSetting('lastWarning', warning);
+    if (warning) this.ledger.addEvent('train_warning', { jobId: res.jobId, version, warning }, { now });
     this.ledger.setSetting('lastJobResult', {
       ok: true, stage: 'train', at: nowIso(now), jobId: res.jobId, version, bytes,
-      metrics: result.metrics ?? null, reloaded: result.reloaded ?? null,
+      metrics: result.metrics ?? null, reloaded: result.reloaded ?? null, warning,
     });
     this.ledger.addEvent('train_done', {
       jobId: res.jobId, version, bytes, memories: trainedIds.length, reloaded: result.reloaded ?? null,
     }, { now });
-    return { version, bytes, snapshotPath, metrics: result.metrics ?? null, jobId: res.jobId };
+    return { version, bytes, snapshotPath, metrics: result.metrics ?? null, jobId: res.jobId, warning };
+  }
+
+  _writeRecallMode(mode) {
+    const allowed = ['weight_only', 'hybrid', 'context_fallback'];
+    const value = allowed.includes(mode) ? mode : 'context_fallback';
+    const file = path.join(this.config.stateDir, 'recall_mode');
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, `${value}\n`, 'utf8');
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      this.logger?.warn?.(`[moemem] cannot write recall_mode: ${error.message}`);
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * Reload the engine weights that match a recall mode:
+   * context_fallback => all-zero moemem snapshot (context only),
+   * weight_only / hybrid => stateDir/memory.safetensors.
+   */
+  async applyRecallModeWeights(mode) {
+    const memoryPath = path.join(this.config.stateDir, 'memory.safetensors');
+    let targetPath = memoryPath;
+    if (mode === 'context_fallback') {
+      if (!fs.existsSync(memoryPath)) return { ok: true, reloaded: false, path: null };
+      targetPath = path.join(this.config.stateDir, 'zero_memory.safetensors');
+      try {
+        zeroSafetensorsFile(memoryPath, targetPath);
+      } catch (error) {
+        const warning = `zero weights not written: ${error.message}`;
+        this.lastWarning = warning;
+        this.ledger.setSetting('lastWarning', warning);
+        this.ledger.addEvent('recall_weights_reload_failed', { recallMode: mode, error: warning });
+        return { ok: false, reloaded: false, error: warning, path: targetPath };
+      }
+    } else if (!fs.existsSync(targetPath)) {
+      return { ok: true, reloaded: false, path: null };
+    }
+    try {
+      await reloadEngine(this.config, { path: targetPath, fetchImpl: this.fetchImpl, timeoutMs: 15000 });
+      this.ledger.addEvent('recall_weights_reloaded', { recallMode: mode, path: targetPath });
+      return { ok: true, reloaded: true, path: targetPath };
+    } catch (error) {
+      const warning = error.message;
+      this.lastWarning = warning;
+      this.ledger.setSetting('lastWarning', warning);
+      this.ledger.addEvent('recall_weights_reload_failed', { recallMode: mode, error: warning });
+      return { ok: false, reloaded: false, error: warning, path: targetPath };
+    }
   }
 
   _queueTrain() {
@@ -857,9 +968,21 @@ export class MoememRuntime {
     if (!candidate.ok) {
       throw new ApiError(400, `invalid config: ${candidate.errors.join('; ')}`, { errors: candidate.errors });
     }
+    const previousRecallMode = this.config.recallMode;
     writeConfigFile(this.configPath, candidate.config);
     this.config = candidate.config;
     this.ledger.addEvent('config_updated', { keys: Object.keys(patch) });
+    if (previousRecallMode !== this.config.recallMode) {
+      this._writeRecallMode(this.config.recallMode);
+      this.lastWarning = null;
+      this.ledger.setSetting('lastWarning', null);
+      this.ledger.addEvent('recall_mode_updated', { recallMode: this.config.recallMode });
+      if (fs.existsSync(path.join(this.config.stateDir, 'memory.safetensors'))) {
+        this.applyRecallModeWeights(this.config.recallMode).catch((error) => {
+          this.logger?.warn?.(`[moemem] recall weight switch failed: ${error.message}`);
+        });
+      }
+    }
     return structuredClone(this.config);
   }
 

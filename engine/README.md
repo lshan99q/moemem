@@ -81,6 +81,21 @@ STRATA_DUMP_TOKENS_DIR=/tmp/dump_tokens # 强制定点 token dump 目录（调�
 `STRATA_MOEMEM_CONTEXT=1` 开启后，`server.py` 的 `Service.prepare` 会读取
 `~/.local/share/moemem/moemem.db`（可用 `STRATA_MOEMEM_DB` 覆盖）中 `consolidated=1` 的记忆，
 合成一条 `[MoEMem 长期记忆]` system 消息再交给模板；Qwen4 模板会把多条 system 消息合并成一段。
+
+### v3 召回模式（server 侧）
+
+server 每次请求解析模式：`STRATA_MOEMEM_RECALL_MODE` 或
+`~/.local/share/moemem/recall_mode` 文件（文件优先于 env）→ 否则 `STRATA_MOEMEM_CONTEXT`。
+
+| 模式 | 行为 |
+|---|---|
+| `weight_only` / `0` | 不注入任何记忆 system 消息（纯权重模式） |
+| `hybrid` | 只轻量注入 `consolidated=0` 的近期暂存记忆（最多 20 条、详情 180 字） |
+| `context_fallback` / `1` | 注入全部 `consolidated=1` 记忆（最多 100 条、详情 500 字），配零权重兜底 |
+
+启动脚本 `/data3/dflash2/start-dflash2.sh` 会按上述文件/环境变量设置
+`STRATA_MOEMEM_CONTEXT` 与 `STRATA_MOEMEM_DISABLE`；插件面板切换模式时同步更新
+`recall_mode` 文件并调用 `/v1/memory/reload` 切换零权重/正式权重。
 效果与边界：
 
 - 裸请求（没有 system prompt）也能正确回答已入权记忆；
@@ -89,7 +104,9 @@ STRATA_DUMP_TOKENS_DIR=/tmp/dump_tokens # 强制定点 token dump 目录（调�
 - 该路径是 PRD §4 允许的精确事实外部轻量检索；权重专家仍是可热切换通道，当前生产配置加载
   `zero-prod-0.1` 零权重，避免未泛化的权重污染输出。
 
-启动脚本 `/data3/dflash2/start-dflash2.sh` 已设置 `STRATA_MOEMEM_CONTEXT=1`（server 进程环境）。
+启动脚本 `/data3/dflash2/start-dflash2.sh` 已按召回模式设置 `STRATA_MOEMEM_CONTEXT`
+（默认 `context_fallback`）。`/data3/dflash2/config-8081.json` 的 `user_args` 应包含
+`--memory-skip-threshold 0.0`（v3 软门控要求关闭默认 0.01 硬跳过）。
 引擎 `config-8081.json` 的 `env` 只传给引擎子进程，不会传给 server 自身。
 
 ## stdin/stdout 命令

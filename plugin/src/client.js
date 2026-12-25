@@ -9,6 +9,7 @@ window.__ModuleLoader__.load({
     const API = '/api/moemem';
     const CATEGORIES = ['人物与关系', '偏好与习惯', '长期背景与项目', '待消化队列'];
     const WRITE_MODES = ['auto', 'mixed', 'confirm'];
+    const RECALL_MODES = ['weight_only', 'hybrid', 'context_fallback'];
     const SCHEDULED_MODES = ['off', '1h', '6h', '12h', 'daily'];
     const SLEEP_PHASE_KEYS = {
       digest: 'phase.digest',
@@ -55,6 +56,7 @@ window.__ModuleLoader__.load({
       'action.close': '关闭',
       'action.retry': '重试',
       'settings.writeMode': '写入模式',
+      'settings.recallMode': '记忆召回模式',
       'settings.frequency': '自动整理',
       'settings.idleMinutes': '空闲触发（分钟）',
       'settings.scheduled': '定时触发',
@@ -65,6 +67,10 @@ window.__ModuleLoader__.load({
       'writeMode.auto': '自动写入',
       'writeMode.mixed': '混合（敏感/重大变更待确认）',
       'writeMode.confirm': '全部待确认',
+      'recallMode.weight_only': '仅权重（关闭上下文注入）',
+      'recallMode.hybrid': '混合（权重 + 未合并记忆轻量上下文）',
+      'recallMode.context_fallback': '上下文回退（注入已合并记忆）',
+      'status.warning': '警告',
       'scheduled.off': '关闭',
       'scheduled.1h': '每 1 小时',
       'scheduled.6h': '每 6 小时',
@@ -203,6 +209,7 @@ window.__ModuleLoader__.load({
       'action.close': 'Close',
       'action.retry': 'Retry',
       'settings.writeMode': 'Write mode',
+      'settings.recallMode': 'Memory recall mode',
       'settings.frequency': 'Automatic consolidation',
       'settings.idleMinutes': 'Idle trigger (minutes)',
       'settings.scheduled': 'Scheduled trigger',
@@ -213,6 +220,10 @@ window.__ModuleLoader__.load({
       'writeMode.auto': 'Automatic',
       'writeMode.mixed': 'Mixed (sensitive/major changes wait)',
       'writeMode.confirm': 'Confirm everything',
+      'recallMode.weight_only': 'Weights only (no context injection)',
+      'recallMode.hybrid': 'Hybrid (weights + light context for unconsolidated memories)',
+      'recallMode.context_fallback': 'Context fallback (inject consolidated memories)',
+      'status.warning': 'Warning',
       'scheduled.off': 'Off',
       'scheduled.1h': 'Every hour',
       'scheduled.6h': 'Every 6 hours',
@@ -625,6 +636,7 @@ window.__ModuleLoader__.load({
 
       const draftFromStatus = useCallback(() => ({
         writeMode: (status && status.writeMode) || 'auto',
+        recallMode: (status && status.recallMode) || 'context_fallback',
         idleMinutes: String(status && status.frequency ? status.frequency.idleMinutes : 15),
         scheduled: (status && status.frequency && status.frequency.scheduled) || 'off',
         scheduledTime: (status && status.frequency && status.frequency.scheduledTime) || '03:00',
@@ -644,6 +656,7 @@ window.__ModuleLoader__.load({
           const freq = cfg.frequency || {};
           setConfigDraft({
             writeMode: cfg.writeMode || 'auto',
+            recallMode: cfg.recallMode || 'context_fallback',
             idleMinutes: String(freq.idleMinutes ?? 15),
             scheduled: freq.scheduled || 'off',
             scheduledTime: freq.scheduledTime || '03:00',
@@ -753,6 +766,7 @@ window.__ModuleLoader__.load({
         }
         run('config', () => api('POST', '/config', {
           writeMode: draft.writeMode,
+          recallMode: draft.recallMode,
           frequency: { idleMinutes: idle, scheduled: draft.scheduled, scheduledTime: draft.scheduledTime },
         }), t('settings.saved'));
       };
@@ -891,6 +905,11 @@ window.__ModuleLoader__.load({
               WRITE_MODES.map((mode) => h('option', { key: mode, value: mode }, t('writeMode.' + mode)))
             )
           ),
+          h('label', { className: 'moemem-field' }, t('settings.recallMode'),
+            h('select', { className: 'moemem-select', value: draft.recallMode, onChange: (e) => updateDraft({ recallMode: e.target.value }) },
+              RECALL_MODES.map((mode) => h('option', { key: mode, value: mode }, t('recallMode.' + mode)))
+            )
+          ),
           h('label', { className: 'moemem-field' }, t('settings.idleMinutes'),
             h('input', { className: 'moemem-input', type: 'number', min: 1, max: 1440, value: draft.idleMinutes,
               onChange: (e) => updateDraft({ idleMinutes: e.target.value }) })
@@ -944,6 +963,9 @@ window.__ModuleLoader__.load({
             h('button', { className: 'moemem-btn', onClick: close, 'aria-label': t('action.close') }, t('action.close'))
           ),
           stats,
+          status && status.warning ? h('div', { className: 'moemem-banner moemem-banner-error', role: 'status' },
+            h('span', null, t('status.warning') + ': ' + status.warning)
+          ) : null,
           controls,
           settings,
           jobRow

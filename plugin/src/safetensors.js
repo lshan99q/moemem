@@ -4,6 +4,7 @@
  * `metadata.format === 'moemem-1'` marker, not to decode tensors.
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import { ApiError } from './errors.js';
 
 export const MOEMEM_FORMAT = 'moemem-1';
@@ -79,6 +80,31 @@ export function readSafetensorsFile(filePath, options = {}) {
     throw new ApiError(400, `cannot read safetensors file: ${error.message}`);
   }
   return parseSafetensors(buffer, options);
+}
+
+/**
+ * Write an all-zero moemem snapshot with the same tensor geometry/metadata as
+ * sourcePath. Used by the context_fallback recall mode ("zero weights, context
+ * only") without needing Python safetensors in the plugin runtime.
+ */
+export function zeroSafetensorsFile(sourcePath, destPath) {
+  const parsed = readSafetensorsFile(sourcePath, { requireMoemem: true });
+  const header = {};
+  for (const [name, info] of Object.entries(parsed.header)) {
+    if (name === '__metadata__') continue;
+    header[name] = { dtype: info.dtype, shape: info.shape, data_offsets: info.data_offsets };
+  }
+  header.__metadata__ = { ...parsed.metadata };
+  const headerBytes = Buffer.from(JSON.stringify(header), 'utf8');
+  const prefix = Buffer.alloc(8);
+  prefix.writeBigUInt64LE(BigInt(headerBytes.length), 0);
+  const data = Buffer.alloc(parsed.dataLength);
+  const out = Buffer.concat([prefix, headerBytes, data]);
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  const tmp = `${destPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, out);
+  fs.renameSync(tmp, destPath);
+  return { path: destPath, bytes: out.length, tensors: Object.keys(parsed.tensors) };
 }
 
 /** Validate a ledger export payload ({version, memories, snapshots, exported_at}). */

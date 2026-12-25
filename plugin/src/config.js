@@ -9,6 +9,7 @@ import path from 'node:path';
 
 export const CATEGORIES = ['人物与关系', '偏好与习惯', '长期背景与项目', '待消化队列'];
 export const WRITE_MODES = ['auto', 'confirm', 'mixed'];
+export const RECALL_MODES = ['weight_only', 'hybrid', 'context_fallback'];
 export const SCHEDULED_MODES = ['off', '1h', '6h', '12h', 'daily'];
 
 /** Categories that the digest prompt is allowed to produce, with common aliases. */
@@ -37,6 +38,7 @@ export function defaultConfig() {
     enabled: true,
     stateDir: path.join(home, '.local', 'share', 'moemem'),
     repoDir: path.join(home, 'moemem'),
+    modelPath: process.env.MOEMEM_MODEL_PATH || '',
     trainerPython: 'python3',
     apiBase: 'http://127.0.0.1:8081',
     apiKey: process.env.STRATA_API_KEY || '',
@@ -55,6 +57,7 @@ export function defaultConfig() {
       scheduledTime: '03:00',
     },
     writeMode: 'auto',
+    recallMode: 'context_fallback',
     genericRatio: 0.2,
     replayK: 10,
     captureEnabled: true,
@@ -132,6 +135,8 @@ export function validateConfig(input) {
   if (!isBool(config.captureEnabled)) errors.push('captureEnabled must be a boolean');
   if (!isBool(config.autoReload)) errors.push('autoReload must be a boolean');
   if (!WRITE_MODES.includes(config.writeMode)) errors.push(`writeMode must be one of ${WRITE_MODES.join(', ')}`);
+  if (!RECALL_MODES.includes(config.recallMode)) errors.push(`recallMode must be one of ${RECALL_MODES.join(', ')}`);
+  if (!isString(config.modelPath)) errors.push('modelPath must be a string');
   checkRange(errors, 'genericRatio', config.genericRatio, 0, 1);
   checkRange(errors, 'replayK', config.replayK, 0, 100, { int: true });
   checkRange(errors, 'maxTurnChars', config.maxTurnChars, 100, 100000, { int: true });

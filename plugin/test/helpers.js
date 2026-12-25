@@ -29,6 +29,7 @@ export function writeFakeTrainer(dir, options = {}) {
     fail = false,
     noResult = false,
     hang = false,
+    metrics = { loss: 0.1, memory_gate_mean: 0.2, generic_gate_mean: 0.3, epochs: 1 },
   } = options;
   const file = path.join(dir, `fake-trainer-${fail ? 'fail' : noResult ? 'noresult' : hang ? 'hang' : 'ok'}`);
   const digestItems = JSON.stringify(items);
@@ -64,7 +65,7 @@ const finish = () => {
   fs.writeFileSync(resultPath, JSON.stringify({
     ok: true, mode: 'train', output: job.train.output, version: job.train.version,
     bytes: buf.length, layers: '20-35', rank: 4,
-    metrics: { loss: 0.1, memory_gate_mean: 0.2, generic_gate_mean: 0.3, epochs: 1 },
+    metrics: ${JSON.stringify(metrics)},
     reloaded: true, elapsed_s: 0.01,
   }));
   process.exit(0);
