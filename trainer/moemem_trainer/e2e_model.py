@@ -43,13 +43,15 @@ class E2EMemoryExpert(MemoryExpert):
         gate = torch.sigmoid(logits)
         delta = gate.unsqueeze(-1) * raw
         if self.capture_delta:
-            self._captured_deltas.append(delta)
+            # Keep all per-layer penalty scalars on the expert device so they
+            # can be stacked even when base layers span multiple GPUs.
+            self._captured_deltas.append(delta.float().pow(2).mean().to(self.up.device))
         return delta
 
     def delta_penalty(self) -> torch.Tensor | None:
         if not self._captured_deltas:
             return None
-        return torch.stack([d.float().pow(2).mean() for d in self._captured_deltas]).mean()
+        return torch.stack(self._captured_deltas).mean()
 
     def apply(self, x: torch.Tensor, layer: int) -> torch.Tensor:
         return x + self.delta(x, layer)
@@ -134,9 +136,9 @@ class MemoryHookManager:
                     return None
                 if x.shape[-1] != self.expert.hidden:
                     raise ValueError(f"layer {layer_idx} input hidden {x.shape[-1]} != expert hidden {self.expert.hidden}")
-                # Move expert layer params to x device on demand (balanced layouts).
-                if self.expert.up.device != x.device:
-                    self.expert.to(x.device)
+                # Never mutate parameter placement inside a forward pass:
+                # expert parameters stay on one device; delta() only moves
+                # activation data, so cross-device autograd stays intact.
                 delta = self.expert.delta(x, layer_idx)
                 new_x = x + delta
                 if args and torch.is_tensor(args[0]):
@@ -264,7 +266,10 @@ class E2EStudentModel:
         else:
             logits = out
         if capture_delta:
-            return logits, self.expert.delta_penalty()
+            penalty = self.expert.delta_penalty()
+            if penalty is not None and penalty.device != logits.device:
+                penalty = penalty.to(logits.device)
+            return logits, penalty
         return logits
 
     def teacher_topk(self, input_ids: torch.Tensor, *, k: int = 32) -> tuple[torch.Tensor, torch.Tensor]:

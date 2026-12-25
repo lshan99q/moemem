@@ -274,6 +274,35 @@ def test_hooks_inject_at_mixer_and_early_layers_no_grad():
     assert not getattr(model.layers[0], '_moemem_v3_wrapped', False)
 
 
+def test_hook_never_moves_expert_parameters_during_forward():
+    torch.manual_seed(5)
+    model = TinyModel(vocab=64, hidden=8, layers=2)
+    ids = torch.tensor([[2, 4, 5, 6]])
+    baseline = model(ids).logits.clone()
+    calls = []
+
+    class DeviceGuardExpert:
+        layers = [1]
+        hidden = 8
+        up = types.SimpleNamespace(device=torch.device('cuda:1'))
+
+        def to(self, *args, **kwargs):
+            raise AssertionError('hook must not move expert parameters during forward')
+
+        def delta(self, x, layer_idx):
+            calls.append((layer_idx, x.device))
+            return torch.full_like(x, 0.25)
+
+    hooks = MemoryHookManager(model, DeviceGuardExpert())
+    hooks.attach()
+    try:
+        injected = model(ids).logits
+    finally:
+        hooks.detach()
+    assert calls == [(1, torch.device('cpu'))]
+    assert not torch.allclose(baseline, injected)
+
+
 def test_e2e_settings_from_job_and_effective_epochs():
     s = E2ETrainSettings.from_job(
         {'learning_rate': 0.001, 'epochs': 12, 'max_epochs': 6, 'rank': 128, 'layers': '2-4', 'base_model': 'org/model', 'resume': True},

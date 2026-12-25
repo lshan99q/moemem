@@ -418,7 +418,7 @@ class E2ETrainer:
                 loss = loss + float(s.delta_penalty_weight) * pen
                 pen_val = float(pen.detach().cpu())
             return loss, {"loss": float(loss.detach().cpu()), "ce": 0.0, "kl": 0.0, "generic_kl": float(kl.detach().cpu()), "delta_penalty": pen_val}
-        ce = F.cross_entropy(answer_logits.float(), ans_ids)
+        ce = F.cross_entropy(answer_logits.float(), ans_ids.to(answer_logits.device))
         kl = kl_topk_loss(answer_logits, t_idx, t_val, temperature=float(s.temperature))
         weight = float(sample.get("sample_weight", 1.0))
         loss = weight * (float(s.ce_weight) * ce + float(s.kl_weight) * kl)
