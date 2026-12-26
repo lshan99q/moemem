@@ -74,7 +74,7 @@ export function defaultConfig() {
     bootstrapPriorReplayRatio: 0.08,
     bootstrapAssetPath: '',
     // --- extensions (not in §4.1, safe defaults) ---
-    backup: { dir: '', keep: 10, daily: true },
+    backup: { dir: '', keep: 10, daily: true, namePattern: '{expert}_{version}_{date}_{time}.safetensors' },
     sensitiveKeywords: [...DEFAULT_SENSITIVE_KEYWORDS],
     genericPrompts: [],
     maxTurnChars: 4000,
@@ -195,6 +195,7 @@ export function validateConfig(input) {
     if (!isString(backup.dir)) errors.push('backup.dir must be a string');
     checkRange(errors, 'backup.keep', backup.keep, 1, 100, { int: true });
     if (!isBool(backup.daily)) errors.push('backup.daily must be a boolean');
+    if (!isString(backup.namePattern) || !backup.namePattern.trim() || backup.namePattern.length > 200) errors.push('backup.namePattern must be a non-empty string up to 200 characters');
   }
 
   if (!Array.isArray(config.sensitiveKeywords) || config.sensitiveKeywords.some((k) => !isString(k))) {

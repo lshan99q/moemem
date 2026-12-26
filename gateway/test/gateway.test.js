@@ -155,6 +155,7 @@ test('proxy: zero-TTFT SSE passthrough, strips body.moemem, captures when record
     dataDir: dir,
     timers: false,
     autoInitBootstrap: false,
+    autoDefaultExpert: true,
   });
   const started = await gw.start();
   try {
@@ -239,6 +240,7 @@ test('sleepPolicy: reject returns strict HTTP 503 with custom message, queue wai
     dataDir: dir,
     timers: false,
     autoInitBootstrap: false,
+    autoDefaultExpert: true,
     config: {
       sleepPolicy: 'reject',
       sleepRejectMessage: '自定义睡眠拒绝：正在做梦整理记忆，请稍后再试',
@@ -318,6 +320,7 @@ test('dashboard stats API, bootstrap v0 auto-init, reset-bootstrap, WebUI static
     upstream: 'http://127.0.0.1:19999',
     dataDir: dir,
     timers: false,
+    autoDefaultExpert: true,
     authToken: 'secret-token-123',
     config: {
       bootstrapAssetPath: prebuiltPath,
@@ -364,12 +367,12 @@ test('dashboard stats API, bootstrap v0 auto-init, reset-bootstrap, WebUI static
 
     // Standalone WebUI served without DSH __ModuleLoader__
     const html = await fetch(`${started.url}/ui`).then((r) => r.text());
-    assert.match(html, /MoEMem v4\.0/);
+    assert.match(html, /MoEMem v4\.\d/);
     const appJs = await fetch(`${started.url}/ui/app.js`).then((r) => r.text());
     assert.equal(appJs.includes('__ModuleLoader__'), false);
     assert.match(appJs, /pending-brain-drawer/);
     assert.match(appJs, /refineAgentTurns/);
-    assert.match(appJs, /bootstrap-rank/);
+    assert.match(appJs, /cf-rank/);
 
     // Bootstrap rank validation + custom rank persistence
     const badRank = await fetch(`${started.url}/api/moemem/actions/bootstrap`, {

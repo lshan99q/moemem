@@ -8,12 +8,58 @@ import path from 'node:path';
 import { ApiError } from './errors.js';
 
 export const DEFAULT_BACKUP_KEEP = 10;
+export const DEFAULT_BACKUP_NAME_PATTERN = '{expert}_{version}_{date}_{time}.safetensors';
+
+/** Strip path separators, control chars and traversal sequences from one name fragment. */
+export function sanitizeNameSegment(value) {
+  return String(value ?? '')
+    .normalize('NFC')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/\s+/g, '_')
+    .slice(0, 80);
+}
+
+/** Render backup.namePattern (placeholders: expert expertId version rank date time timestamp). */
+export function renderBackupName(pattern, vars = {}, now = Date.now()) {
+  const d = new Date(now);
+  const p2 = (n) => String(n).padStart(2, '0');
+  const table = {
+    expert: vars.expert || 'expert',
+    expertId: vars.expertId || 'default',
+    version: vars.version || 'v0',
+    rank: vars.rank ?? '',
+    date: `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}`,
+    time: `${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`,
+    timestamp: Math.floor(d.getTime() / 1000),
+  };
+  const source = typeof pattern === 'string' && pattern.trim() ? pattern.trim() : DEFAULT_BACKUP_NAME_PATTERN;
+  let out = source.replace(/\{(\w+)\}/g, (m, key) => (key in table ? sanitizeNameSegment(table[key]) : ''));
+  out = out.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').replace(/\.{2,}/g, '_').replace(/^[.\s]+/, '').slice(0, 200);
+  if (!/\.safetensors$/i.test(out)) out += '.safetensors';
+  if (/^\.safetensors$/i.test(out)) out = 'backup.safetensors';
+  return out;
+}
+
+/** Return dir/name, appending -2, -3 ... when the file already exists. */
+export function uniqueFilePath(dir, name) {
+  let target = path.join(dir, name);
+  if (!fs.existsSync(target)) return target;
+  const ext = '.safetensors';
+  const base = name.slice(0, -ext.length);
+  for (let i = 2; i < 10000; i += 1) {
+    target = path.join(dir, `${base}-${i}${ext}`);
+    if (!fs.existsSync(target)) return target;
+  }
+  return path.join(dir, `${base}-${Date.now()}${ext}`);
+}
 
 export function defaultBackupSettings(config) {
   return {
     dir: path.join(config.stateDir, 'backups'),
     keep: DEFAULT_BACKUP_KEEP,
     daily: true,
+    namePattern: DEFAULT_BACKUP_NAME_PATTERN,
   };
 }
 
@@ -24,7 +70,9 @@ export function normalizeBackupSettings(input, config) {
   const keepRaw = Number(raw.keep);
   const keep = Number.isFinite(keepRaw) ? Math.max(1, Math.min(1000, Math.floor(keepRaw))) : base.keep;
   const daily = raw.daily === undefined ? base.daily : Boolean(raw.daily);
-  return { dir, keep, daily };
+  const namePattern = typeof raw.namePattern === 'string' && raw.namePattern.trim()
+    ? raw.namePattern.trim().slice(0, 200) : base.namePattern;
+  return { dir, keep, daily, namePattern };
 }
 
 export function validateBackupSettings(input, config) {
@@ -38,6 +86,9 @@ export function validateBackupSettings(input, config) {
     if (!Number.isInteger(keep) || keep < 1 || keep > 1000) errors.push('keep must be an integer between 1 and 1000');
   }
   if (input.daily !== undefined && typeof input.daily !== 'boolean') errors.push('daily must be a boolean');
+  if (input.namePattern !== undefined && (typeof input.namePattern !== 'string' || !input.namePattern.trim() || input.namePattern.length > 200)) {
+    errors.push('namePattern must be a non-empty string up to 200 characters');
+  }
   return { ok: errors.length === 0, errors, settings: normalizeBackupSettings(input, config) };
 }
 
@@ -86,7 +137,7 @@ function copyIfExists(source, target) {
 /**
  * Create one backup. Returns {stamp, dir, files, kept, removed}.
  */
-export function createBackup({ stateDir, db, settings, now = Date.now() }) {
+export function createBackup({ stateDir, db, settings, now = Date.now(), naming = {} }) {
   const resolved = normalizeBackupSettings(settings, { stateDir });
   fs.mkdirSync(resolved.dir, { recursive: true });
   const stamp = backupStamp(now);
@@ -109,8 +160,11 @@ export function createBackup({ stateDir, db, settings, now = Date.now() }) {
   }
   if (dbBackedUp) files.push(dbTarget);
 
-  const memoryTarget = path.join(resolved.dir, `moemem-${stamp}.safetensors`);
-  if (copyIfExists(path.join(stateDir, 'memory.safetensors'), memoryTarget)) files.push(memoryTarget);
+  const memoryTarget = uniqueFilePath(resolved.dir, renderBackupName(resolved.namePattern, naming, now));
+  if (copyIfExists(path.join(stateDir, 'memory.safetensors'), memoryTarget)) {
+    files.push(memoryTarget);
+    fs.writeFileSync(path.join(resolved.dir, `moemem-${stamp}.meta.json`), JSON.stringify({ weights: path.basename(memoryTarget) }));
+  }
 
   const configTarget = path.join(resolved.dir, `moemem-${stamp}.config.json`);
   if (copyIfExists(path.join(stateDir, 'config.json'), configTarget)) files.push(configTarget);
@@ -118,7 +172,14 @@ export function createBackup({ stateDir, db, settings, now = Date.now() }) {
   const backups = listBackups(resolved.dir);
   const removed = [];
   for (const old of backups.slice(resolved.keep)) {
-    for (const suffix of ['.db', '.safetensors', '.config.json']) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(resolved.dir, `moemem-${old.stamp}.meta.json`), 'utf8'));
+      if (meta && typeof meta.weights === 'string' && meta.weights === path.basename(meta.weights)) {
+        fs.unlinkSync(path.join(resolved.dir, meta.weights));
+        removed.push(path.join(resolved.dir, meta.weights));
+      }
+    } catch { /* no sidecar */ }
+    for (const suffix of ['.db', '.safetensors', '.config.json', '.meta.json']) {
       const target = path.join(resolved.dir, `moemem-${old.stamp}${suffix}`);
       try {
         fs.unlinkSync(target);
@@ -140,13 +201,13 @@ export function todayString(now = Date.now()) {
  * Run a backup at most once per local day when `settings.daily` is true.
  * Returns null when skipped.
  */
-export function maybeDailyBackup({ stateDir, db, settings, ledger, now = Date.now() }) {
+export function maybeDailyBackup({ stateDir, db, settings, ledger, now = Date.now(), naming = {} }) {
   const resolved = normalizeBackupSettings(settings, { stateDir });
   if (!resolved.daily) return null;
   const today = todayString(now);
   const last = ledger ? ledger.getSetting('backupLastAt', null) : null;
   if (last === today) return null;
-  const result = createBackup({ stateDir, db, settings: resolved, now });
+  const result = createBackup({ stateDir, db, settings: resolved, now, naming });
   if (ledger) ledger.setSetting('backupLastAt', today);
   return result;
 }

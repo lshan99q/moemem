@@ -20,6 +20,7 @@ import { fetchEngineStatus, reloadEngine } from './engine.js';
 import {
   createBackup, maybeDailyBackup, normalizeBackupSettings, validateBackupSettings, listBackups,
 } from './backup.js';
+import { installExpertMethods, initRegistry } from './experts.js';
 import { parseSafetensors, validateLedgerExport, MOEMEM_FORMAT, zeroSafetensorsFile } from './safetensors.js';
 
 function toIsoOrNull(ms) {
@@ -92,45 +93,18 @@ export class MoememRuntime {
     }
     if (!base.apiKey && process.env.STRATA_API_KEY) base.apiKey = process.env.STRATA_API_KEY;
     this.config = base;
-    this.configPath = path.join(this.config.stateDir, 'config.json');
-
-    for (const dir of ['', 'jobs', 'snapshots', 'exports', 'backups', 'capture']) {
-      fs.mkdirSync(dir ? path.join(this.config.stateDir, dir) : this.config.stateDir, { recursive: true });
-    }
-
-    this.db = openDatabase(path.join(this.config.stateDir, 'moemem.db'));
-    this.ledger = new Ledger(this.db);
-    this.paused = Boolean(this.ledger.getSetting('paused', false));
-    this.incognito = Boolean(this.ledger.getSetting('incognito', false));
-    const sessions = this.ledger.getSetting('incognitoSessions', []);
-    this.incognitoSessions = new Set(Array.isArray(sessions) ? sessions.map(String) : []);
-    this.lastError = this.ledger.getSetting('lastError', null);
-    this.lastWarning = this.ledger.getSetting('lastWarning', null);
+    this.rootDir = base.stateDir;
+    this.configPath = path.join(this.rootDir, 'config.json');
+    fs.mkdirSync(this.rootDir, { recursive: true });
+    this.registry = initRegistry(this.rootDir, {
+      autoDefault: options.autoDefaultExpert === true,
+      rank: this.config.engine?.memoryRank,
+      layers: this.config.engine?.memoryLayers,
+    });
+    const active = this.registry.experts.find((x) => x.id === this.registry.activeExpertId) || null;
+    this.activeExpert = null;
+    this._bindExpert(active);
     this._writeRecallMode(this.config.recallMode);
-
-    this.trainer = new TrainerRunner({
-      getConfig: () => this.config,
-      ledger: this.ledger,
-      now: this.now,
-      spawnImpl: this.spawnImpl,
-      logger: this.logger,
-    });
-
-    this.scheduler = new Scheduler({
-      getConfig: () => this.config,
-      isPaused: () => this.paused,
-      ledger: this.ledger,
-      startJob: (trigger) => this._schedulerStart(trigger),
-      now: this.now,
-      tickMs: options.schedulerTickMs,
-      idleRetryMs: options.idleRetryMs,
-      onTrigger: options.onTrigger,
-    });
-    const latestTurn = this.ledger.latestTurnAt();
-    if (latestTurn) {
-      const time = Date.parse(latestTurn);
-      if (Number.isFinite(time)) this.scheduler.onActivity(time);
-    }
     this._sleepWaiters = new Set();
     // Auto-initialize v0 bootstrap prior ONLY when memory store is brand new.
     if (options.autoInitBootstrap !== false) {
@@ -145,6 +119,7 @@ export class MoememRuntime {
   // ---------------------------------------------------------------- lifecycle
 
   start() {
+    this._started = true;
     if (!this.timersEnabled) return;
     this.scheduler.start();
     if (!this.backupTimer) {
@@ -156,6 +131,7 @@ export class MoememRuntime {
             settings: this.config.backup,
             ledger: this.ledger,
             now: this.now(),
+            naming: this._backupNaming(),
           });
         } catch (error) {
           this.logger?.warn?.(`[moemem] daily backup failed: ${error.message}`);
@@ -289,6 +265,10 @@ export class MoememRuntime {
       sleepQueueTimeoutMs: config.sleepQueueTimeoutMs,
       capturePolicy: config.capturePolicy || 'all',
       refineAgentTurns: Boolean(config.refineAgentTurns),
+      activeExpertId: this.activeExpert ? this.activeExpert.id : null,
+      activeExpert: this.activeExpert ? { id: this.activeExpert.id, name: this.activeExpert.name, rank: this.activeExpert.rank, initMode: this.activeExpert.initMode } : null,
+      expertCount: this.registry.experts.length,
+      needsOnboarding: this.registry.experts.length === 0,
       bootstrap: this.getBootstrapStatus(),
       warning: this.lastWarning,
       lastConsolidation: this.ledger.getSetting('lastDigestAt', null),
@@ -614,7 +594,7 @@ export class MoememRuntime {
   _writeRecallMode(mode) {
     const allowed = ['weight_only', 'hybrid', 'context_fallback'];
     const value = allowed.includes(mode) ? mode : 'context_fallback';
-    const file = path.join(this.config.stateDir, 'recall_mode');
+    const file = path.join(this.rootDir, 'recall_mode');
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
     try {
       fs.writeFileSync(tmp, `${value}\n`, 'utf8');
@@ -1011,7 +991,7 @@ export class MoememRuntime {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new ApiError(400, 'config must be an object');
     if (patch.stateDir !== undefined) {
       const nextStateDir = path.resolve(expandHome(String(patch.stateDir)));
-      if (nextStateDir !== path.resolve(this.config.stateDir)) {
+      if (nextStateDir !== path.resolve(this.rootDir)) {
         throw new ApiError(400, 'stateDir cannot be changed while the plugin is running');
       }
     }
@@ -1020,7 +1000,7 @@ export class MoememRuntime {
       throw new ApiError(400, `invalid config: ${candidate.errors.join('; ')}`, { errors: candidate.errors });
     }
     const previousRecallMode = this.config.recallMode;
-    writeConfigFile(this.configPath, candidate.config);
+    writeConfigFile(this.configPath, { ...candidate.config, stateDir: this.rootDir });
     this.config = candidate.config;
     this.ledger.addEvent('config_updated', { keys: Object.keys(patch) });
     if (previousRecallMode !== this.config.recallMode) {
@@ -1059,12 +1039,12 @@ export class MoememRuntime {
     if (!validation.ok) throw new ApiError(400, `invalid backup settings: ${validation.errors.join('; ')}`, { errors: validation.errors });
     const candidate = validateConfig(mergeConfig(this.config, { backup: validation.settings }));
     if (!candidate.ok) throw new ApiError(400, `invalid config: ${candidate.errors.join('; ')}`, { errors: candidate.errors });
-    writeConfigFile(this.configPath, candidate.config);
+    writeConfigFile(this.configPath, { ...candidate.config, stateDir: this.rootDir });
     this.config = candidate.config;
     this.ledger.addEvent('backup_settings_updated', validation.settings);
     let backup = null;
     if (body.action === 'run' || body.run === true) {
-      backup = createBackup({ stateDir: this.config.stateDir, db: this.db, settings: validation.settings, now: this.now() });
+      backup = createBackup({ stateDir: this.config.stateDir, db: this.db, settings: validation.settings, now: this.now(), naming: this._backupNaming() });
       this.ledger.setSetting('backupLastAt', new Date(this.now()).toISOString().slice(0, 10));
       this.ledger.addEvent('backup_created', { dir: backup.dir, files: backup.files.length, kept: backup.kept, removed: backup.removed.length });
     }
@@ -1132,6 +1112,7 @@ export class MoememRuntime {
 
   /** Capture a user+assistant turn asynchronously from the proxy layer. */
   captureGatewayTurn({ sessionId = null, userText = '', assistantText = '', now = this.now() } = {}) {
+    if (!this.activeExpert) return { captured: 0 };
     if (!this.config.captureEnabled || this.paused) return { captured: 0 };
     if (this.isIncognitoFor(sessionId)) return { captured: 0 };
     const maxChars = Math.max(100, Number(this.config.maxTurnChars) || 4000);
@@ -1159,6 +1140,10 @@ export class MoememRuntime {
     const now = this.now();
     return {
       ...this.ledger.getDashboardStats({ now }),
+      expertCount: this.registry.experts.length,
+      activeExpert: this.activeExpert ? { id: this.activeExpert.id, name: this.activeExpert.name, rank: this.activeExpert.rank, version: this.ledger.listSnapshots()[0]?.version ?? null } : null,
+      needsOnboarding: this.registry.experts.length === 0,
+      sleepCount: this.ledger.countSleeps(),
       sleeping: this.isSleeping(),
       bootstrap: this.getBootstrapStatus(),
     };
@@ -1167,19 +1152,20 @@ export class MoememRuntime {
   // ----------------------------------------- v4 bootstrap prior (v0 白模)
 
   /** Find a prebuilt memory_v0_bootstrap.safetensors whose layers/rank match config. */
-  findMatchingBootstrapAsset() {
+  findMatchingBootstrapAsset(want = {}) {
+    const stateDir = want.stateDir || this.config.stateDir;
     const candidates = [];
     if (typeof this.config.bootstrapAssetPath === 'string' && this.config.bootstrapAssetPath.trim()) {
       candidates.push(expandHome(this.config.bootstrapAssetPath.trim()));
     }
-    candidates.push(path.join(this.config.stateDir, 'memory_v0_bootstrap.safetensors'));
-    candidates.push(path.join(this.config.stateDir, 'snapshots', 'v0.safetensors'));
+    candidates.push(path.join(stateDir, 'memory_v0_bootstrap.safetensors'));
+    if (!want.skipSnapshot) candidates.push(path.join(stateDir, 'snapshots', 'v0.safetensors'));
     candidates.push(path.join(GATEWAY_ASSETS_DIR, 'memory_v0_bootstrap.safetensors'));
     if (this.config.repoDir) {
       candidates.push(path.join(expandHome(this.config.repoDir), 'gateway', 'assets', 'memory_v0_bootstrap.safetensors'));
     }
-    const wantLayers = String(this.config.engine?.memoryLayers || '20-35').trim();
-    const wantRank = String(this.config.engine?.memoryRank ?? 64);
+    const wantLayers = String(want.layers || this.config.engine?.memoryLayers || '20-35').trim();
+    const wantRank = String(want.rank ?? this.config.engine?.memoryRank ?? 64);
     for (const candidate of candidates) {
       if (!candidate || !fs.existsSync(candidate)) continue;
       try {
@@ -1215,6 +1201,7 @@ export class MoememRuntime {
 
   /** Initialize an empty memory store from prebuilt bootstrap prior `v0` (zero-wait). */
   initBootstrapIfEmpty() {
+    if (!this.activeExpert) return { initialized: false, reason: 'no_expert' };
     const memoryPath = path.join(this.config.stateDir, 'memory.safetensors');
     if (fs.existsSync(memoryPath) || this.ledger.listSnapshots().length > 0) {
       return { initialized: false, reason: 'already_initialized' };
@@ -1353,6 +1340,8 @@ export class MoememRuntime {
     };
   }
 }
+
+installExpertMethods(MoememRuntime);
 
 export { MOEMEM_FORMAT, versionNumber, formatVersion };
 

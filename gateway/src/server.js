@@ -25,6 +25,24 @@ const STATIC_FILES = {
 };
 
 function serveStatic(res, pathname) {
+  const vendor = /^\/ui\/vendor\/morphicons\/([A-Za-z0-9._-]+)$/.exec(pathname);
+  if (vendor) {
+    const name = vendor[1];
+    const full = path.join(WEB_DIR, 'vendor', 'morphicons', name);
+    if (!name.endsWith('.js') && name !== 'LICENSE' || !fs.existsSync(full)) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('not found');
+      return true;
+    }
+    const buf = fs.readFileSync(full);
+    res.writeHead(200, {
+      'content-type': name.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'text/plain; charset=utf-8',
+      'content-length': buf.length,
+      'cache-control': 'public, max-age=3600',
+    });
+    res.end(buf);
+    return true;
+  }
   const entry = STATIC_FILES[pathname];
   if (!entry) return false;
   const fullPath = path.join(WEB_DIR, entry.file);
@@ -63,6 +81,7 @@ export function createGatewayServer(options = {}) {
     spawnImpl: options.spawnImpl,
     now: options.now,
     autoInitBootstrap: options.autoInitBootstrap,
+    autoDefaultExpert: options.autoDefaultExpert,
   });
 
   const apiHandler = createHttpAdapter(runtime, {

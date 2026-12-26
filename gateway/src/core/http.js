@@ -48,6 +48,15 @@ export async function routeApi(runtime, request) {
     case 'GET /status':
       return json(200, await runtime.getStatus());
 
+    case 'GET /experts':
+      return json(200, { ok: true, ...runtime.listExperts() });
+
+    case 'POST /experts':
+      return json(200, { ok: true, ...(await runtime.createExpert(body)) });
+
+    case 'GET /backup/preview':
+      return json(200, { ok: true, pattern: query.pattern ?? null, preview: runtime.previewBackupName(query.pattern) });
+
     case 'GET /stats':
       return json(200, { ok: true, ...runtime.getDashboardStats() });
 
@@ -119,6 +128,16 @@ export async function routeApi(runtime, request) {
 
     case 'POST /actions/reset-bootstrap':
       return json(200, { ok: true, ...(await runtime.resetToBootstrap(body)) });
+  }
+
+  if (segments[0] === 'experts' && segments.length >= 2) {
+    const id = segments[1];
+    const action = segments[2];
+    if (method === 'POST' && action === 'activate' && segments.length === 3) return json(200, { ok: true, ...(await runtime.activateExpert(id)) });
+    if (method === 'GET' && action === 'snapshots' && segments.length === 3) return json(200, { ok: true, items: runtime.listExpertSnapshots(id) });
+    if (method === 'POST' && action === 'rollback' && segments.length === 3) return json(200, { ok: true, ...(await runtime.rollbackExpert(id, body.version)) });
+    if (method === 'POST' && action === 'export' && segments.length === 3) return json(200, { ok: true, ...runtime.exportExpertSnapshot(id, body.version) });
+    if (method === 'DELETE' && segments.length === 2) return json(200, { ok: true, ...(await runtime.deleteExpert(id)) });
   }
 
   if (segments[0] === 'memories' && segments.length === 2) {

@@ -744,6 +744,12 @@ export class Ledger {
       .map((row) => ({ id: row.id, at: row.at, type: row.type, detail: parseJson(row.detail, row.detail ?? null) }));
   }
 
+  /** Number of completed sleep cycles (v4 sleep_finished events, or legacy train_done). */
+  countSleeps() {
+    const n = (type) => Number(this.db.prepare('SELECT COUNT(*) AS n FROM events WHERE type = ?').get(type)?.n ?? 0);
+    return Math.max(n('sleep_finished'), n('train_done'));
+  }
+
   /** Clear personal memories and pending turns (used by Reset to Bootstrap v0). */
   clearPersonalMemories() {
     return transaction(this.db, () => {
