@@ -175,6 +175,8 @@ test('WebUI: 4-page hash nav, morphicons vendored and served offline', async () 
     assert.equal(app.includes('http://') || app.includes('https://'), false, 'no CDN');
     const css = await (await fetch(url + '/ui/style.css')).text();
     assert.ok(css.includes('.mm-nav') && css.includes('.mm-pulse'));
+    for (const credit of ['Yaya12085', 'AyuuLima', 'Zadrus', 'aadium', 'Javierrocadev']) assert.ok(css.includes('Uiverse.io by ' + credit), credit);
+    assert.ok(app.includes('mm-diamonds') && app.includes('NAV_ALT'));
     for (const f of ['dom.js', 'index.js', 'LICENSE']) {
       const res = await fetch(url + '/ui/vendor/morphicons/' + f);
       assert.equal(res.status, 200, f);

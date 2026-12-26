@@ -21,7 +21,14 @@ const ICON_D = {
   chevUp: 'M6 15l6-6 6 6',
   plus: 'M12 5v14 M5 12h14',
   close: 'M18 6L6 18 M6 6l12 12',
+  diamond: 'M12 3l9 9-9 9-9-9z',
+  sparkle: 'M12 3v4 M12 17v4 M3 12h4 M17 12h4 M7 7l2 2 M15 15l2 2 M15 9l2-2 M7 17l2-2',
+  doc: 'M4 4h16v16H4z M8 9h8 M8 13h5',
+  menu: 'M4 6h16 M4 12h16 M4 18h16',
 };
+const NAV_ALT = { grid: 'diamond', brain: 'sparkle', book: 'doc', sliders: 'menu' };
+const SPINNER = '<svg class="mm-ring" viewBox="0 0 66 66" aria-hidden="true"><circle class="path" stroke="url(#mm-grad)" r="20" cy="33" cx="33" stroke-width="2" fill="transparent"></circle><linearGradient id="mm-grad"><stop stop-opacity="1" stop-color="#6c8cff" offset="0%"></stop><stop stop-opacity="0" stop-color="#77ebeb" offset="100%"></stop></linearGradient></svg>';
+const DIAMONDS = '<span class="mm-diamonds" title="运行中"><i></i><i></i><i></i></span>';
 
 const state = {
   loading: true, error: null, status: null, stats: null, experts: null, memories: [], backup: null, events: [],
@@ -56,6 +63,16 @@ function applyMorphs() {
       if (m.set) m.set(iconNode(from));
       m.morphTo(iconNode(svg.dataset.icon));
     } catch { /* static SVG fallback */ }
+  });
+  if (!morph || !morph.createMorph) return;
+  document.querySelectorAll('.mm-nav-item').forEach((a) => {
+    const svg = a.querySelector('svg');
+    const name = svg && svg.dataset.icon;
+    if (!name || !NAV_ALT[name]) return;
+    let m;
+    try { m = morph.createMorph(svg.querySelector('path'), iconNode(name)); } catch { return; }
+    a.addEventListener('mouseenter', () => { try { m.morphTo(iconNode(NAV_ALT[name])); } catch { /* ignore */ } });
+    a.addEventListener('mouseleave', () => { try { m.morphTo(iconNode(name)); } catch { /* ignore */ } });
   });
 }
 function bytes(n) {
@@ -177,7 +194,7 @@ function statusBar() {
   const st = state.status || {};
   const ex = st.activeExpert;
   const sleeping = Boolean(st.sleeping);
-  const dot = sleeping ? '<span class="mm-pulse" title="睡眠整理中"></span>' : '<span class="mm-dot ' + (st.engine?.reachable ? 'ready' : 'error') + '"></span>';
+  const dot = sleeping ? DIAMONDS : '<span class="mm-dot ' + (st.engine?.reachable ? 'ready' : 'error') + '"></span>';
   return '<div class="mm-statusbar"><div class="mm-row">' + dot +
     '<strong>' + (ex ? '当前专家：' + esc(ex.name) + ' · Rank ' + esc(ex.rank) : '尚未创建记忆专家') + '</strong>' +
     '<span class="mm-pill ' + (st.engine?.reachable ? 'ok' : 'err') + '">Strata ' + (st.engine?.reachable ? '在线' : '离线') + '</span>' +
@@ -208,7 +225,7 @@ function pageDashboard() {
     drawer = '<div class="mm-pending-drawer" id="pending-brain-drawer"><div class="mm-pending-drawer-head"><h3>待入脑记忆明细（共 ' + items.length + ' 条）</h3><button class="mm-btn mm-btn-sm" data-act="toggle-pending">收起</button></div>' + rows + '</div>';
   }
   const trainBody = job.active
-    ? '<div class="mm-kpi-value"><span class="mm-pulse"></span> ' + pct + '%</div><div class="mm-kpi-sub">' + esc(job.phase || '运行中') + ' · ' + esc(job.message || '') + '</div><div class="mm-progress-track"><div class="mm-progress-fill" style="width:' + pct + '%"></div></div>' +
+    ? '<div class="mm-kpi-value">' + DIAMONDS + ' ' + pct + '%</div><div class="mm-kpi-sub">' + esc(job.phase || '运行中') + ' · ' + esc(job.message || '') + '</div><div class="mm-progress-track"><div class="mm-progress-fill" style="width:' + pct + '%"></div></div>' +
       '<button class="mm-btn mm-btn-sm mm-btn-danger" data-act="cancel-job">取消任务</button>'
     : '<div class="mm-kpi-value">空闲</div><div class="mm-kpi-sub">Strata ' + (st.engine?.reachable ? '在线' : '离线') + ' · 单次 0ms 开关 ' + (st.perRequestToggle ? '已就绪' : '降级') + '</div>';
   return statusBar() +
@@ -225,7 +242,7 @@ function createFormHtml(onboarding) {
     (onboarding ? '' : '<button class="mm-btn mm-btn-sm" data-act="close-create">' + ico('close', 'create-btn', 'mm-ico-sm') + ' 取消</button>') + '</div>' +
     '<div class="mm-grid-2"><label class="mm-field">专家名字（必填，如「小柚」「小白」）<input class="mm-input" id="cf-name" value="' + esc(f.name) + '" maxlength="40"></label>' +
     '<label class="mm-field">Rank（体积随 rank 线性增长）<select class="mm-select" id="cf-rank">' + [64, 128, 256, 512, 1024].map((r) => '<option value="' + r + '" ' + (Number(f.rank) === r ? 'selected' : '') + '>' + r + ' · 约 ' + approxMB(r) + ' MB</option>').join('') + '</select></label></div>' +
-    '<div class="mm-toggle-row"><span>初始化白模 v0（内置不乱答 / 自然记忆归属 / 防跑偏本能；关闭则为全 0 空白权重）</span><label class="mm-switch"><input type="checkbox" id="cf-bootstrap" ' + (f.bootstrap ? 'checked' : '') + '><span class="mm-slider"></span></label></div>' +
+    '<div class="mm-toggle-row"><span>初始化白模 v0（内置不乱答 / 自然记忆归属 / 防跑偏本能；关闭则为全 0 空白权重）</span><input class="mm-switch" type="checkbox" id="cf-bootstrap" ' + (f.bootstrap ? 'checked' : '') + '></div>' +
     '<div class="mm-row"><button class="mm-btn mm-btn-primary" data-act="submit-create" ' + (state.busy === 'create' ? 'disabled' : '') + '>创建并切换生效</button></div></div>';
 }
 function expertCard(ex) {
@@ -277,7 +294,7 @@ function pageLedger() {
     '<section class="mm-section">' + body + '</section>';
 }
 function sw(attr, checked, label) {
-  return '<div class="mm-toggle-row"><span>' + label + '</span><label class="mm-switch"><input type="checkbox" ' + attr + ' ' + (checked ? 'checked' : '') + '><span class="mm-slider"></span></label></div>';
+  return '<div class="mm-toggle-row"><span>' + label + '</span><input class="mm-switch" type="checkbox" ' + attr + ' ' + (checked ? 'checked' : '') + '></div>';
 }
 function sel(attr, value, options) {
   return '<select class="mm-select" ' + attr + '>' + options.map(([v, l]) => '<option value="' + v + '" ' + (value === v ? 'selected' : '') + '>' + l + '</option>').join('') + '</select>';
@@ -326,7 +343,7 @@ function render() {
   const root = document.getElementById('app');
   if (!root) return;
   if (state.loading && !state.status) {
-    root.innerHTML = '<div class="mm-loading-screen"><div class="mm-spinner"></div><div>正在加载 MoEMem 网关状态…</div></div>';
+    root.innerHTML = '<div class="mm-loading-screen">' + SPINNER + '<div>正在加载 MoEMem 网关状态…</div></div>';
     return;
   }
   const active = document.activeElement;

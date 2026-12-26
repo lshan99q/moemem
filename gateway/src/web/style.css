@@ -161,16 +161,6 @@ body {
 .mm-btn:active:not(:disabled) { transform: translateY(2px); box-shadow: 0 0 0 rgba(0,0,0,.28); }
 .mm-btn-primary { box-shadow: 0 2px 0 rgba(30,50,140,.65), inset 0 1px 0 rgba(255,255,255,.25); }
 
-/* uiverse-galaxy style toggle switch */
-.mm-switch { position: relative; display: inline-block; width: 44px; height: 24px; flex-shrink: 0; }
-.mm-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
-.mm-slider { position: absolute; inset: 0; border-radius: 999px; background: var(--panel-alt); border: 1px solid var(--border); box-shadow: inset 0 2px 4px rgba(0,0,0,.35); cursor: pointer; transition: background .2s, border-color .2s; }
-.mm-slider::before { content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px; border-radius: 50%; background: linear-gradient(145deg, #f4f6ff, #aab4d4); box-shadow: 0 2px 4px rgba(0,0,0,.4); transition: transform .22s cubic-bezier(.3,1.5,.5,1); }
-.mm-switch input:checked + .mm-slider { background: var(--accent); border-color: var(--accent); }
-.mm-switch input:checked + .mm-slider::before { transform: translateX(20px); }
-.mm-switch input:focus-visible + .mm-slider { outline: 2px solid var(--accent); outline-offset: 2px; }
-.mm-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; font-size: 13px; }
-
 /* pulse loader (sleep / training) */
 .mm-pulse { position: relative; display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: var(--warn); }
 .mm-pulse::after { content: ""; position: absolute; inset: -6px; border-radius: 50%; border: 2px solid var(--warn); opacity: .6; animation: mm-breathe 1.8s ease-in-out infinite; }
@@ -179,3 +169,72 @@ body {
 .mm-chip { cursor: pointer; border: 1px solid var(--border); background: var(--panel-alt); color: var(--text); border-radius: 999px; padding: 2px 10px; font-size: 12px; font-family: monospace; }
 .mm-chip:hover { border-color: var(--accent); color: var(--accent); }
 .mm-kpi.clickable { cursor: pointer; }
+
+/* =====================================================================
+ * Uiverse Galaxy components (MIT, https://github.com/uiverse-io/galaxy),
+ * adapted to theme variables. Originals credited per block.
+ * ===================================================================== */
+
+/* From Uiverse.io by Yaya12085 (Toggle-switches/Yaya12085_curvy-frog-97) - switch, toggle */
+.mm-switch {
+  position: relative; flex-shrink: 0; height: 1.5rem; width: 3rem; cursor: pointer;
+  appearance: none; -webkit-appearance: none; border-radius: 9999px;
+  background-color: rgba(100, 116, 139, 0.38); transition: all .3s ease;
+}
+.mm-switch:checked { background-color: var(--accent); }
+.mm-switch::before {
+  position: absolute; content: ""; left: calc(1.5rem - 1.6rem); top: calc(1.5rem - 1.6rem);
+  display: block; height: 1.6rem; width: 1.6rem; cursor: pointer;
+  border: 1px solid rgba(100, 116, 139, 0.53); border-radius: 9999px; background-color: #fff;
+  box-shadow: 0 3px 10px rgba(100, 116, 139, 0.33); transition: all .3s ease;
+}
+.mm-switch:hover::before { box-shadow: 0 0 0 8px rgba(128, 128, 128, .15); }
+.mm-switch:checked:hover::before { box-shadow: 0 0 0 8px var(--accent-bg); }
+.mm-switch:checked::before { transform: translateX(100%); border-color: var(--accent); }
+.mm-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+/* From Uiverse.io by AyuuLima (Buttons/AyuuLima_modern-wasp-21) - gradient glow button */
+.mm-btn-primary {
+  position: relative; isolation: isolate; border: none; color: #fff; font-weight: 600;
+  background-color: #0d1020; border-radius: 10px; padding: 7px 16px; box-shadow: none;
+}
+.mm-btn-primary::before {
+  content: ""; position: absolute; inset: 0; border-radius: 10px; z-index: -2;
+  background: linear-gradient(-45deg, var(--accent) 0%, #77ebeb 100%);
+  transition: transform .6s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+}
+.mm-btn-primary::after {
+  content: ""; position: absolute; inset: 2px; border-radius: 8px; z-index: -1; background: #0d1020;
+}
+.mm-btn-primary > * { position: relative; }
+.mm-btn-primary:hover:not(:disabled)::before { transform: rotate(-180deg) scale(1.08); }
+.mm-btn-primary:active:not(:disabled)::before { transform: scale(.92); }
+.mm-btn-primary:hover:not(:disabled) { filter: drop-shadow(0 0 14px var(--accent)); }
+.mm-btn-primary:disabled { filter: none; }
+
+/* From Uiverse.io by Zadrus (loaders/Zadrus_sweet-dragon-8) - diamond fade loader */
+.mm-diamonds { display: inline-flex; align-items: center; vertical-align: middle; }
+.mm-diamonds i {
+  width: 14px; height: 14px; margin: 0 2px; opacity: 0;
+  clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
+  background: linear-gradient(45deg, #ffba00, #ff6c00); animation: mm-fade-in-out 1.5s ease-in-out infinite;
+}
+.mm-diamonds i:nth-child(2) { transform: rotateY(180deg); animation-delay: .5s; }
+.mm-diamonds i:nth-child(3) { animation-delay: 1s; }
+@keyframes mm-fade-in-out { 0%, 100% { opacity: 0; } 50% { opacity: 1; } }
+
+/* From Uiverse.io by aadium (loaders/aadium_friendly-puma-64) - gradient ring spinner */
+.mm-ring { width: 72px; height: 72px; animation: mm-rotation .75s linear infinite; border-radius: 100em; }
+.mm-ring .path { stroke-dasharray: 100; stroke-dashoffset: 20; stroke-linecap: round; }
+@keyframes mm-rotation { to { transform: rotate(360deg); } }
+
+/* From Uiverse.io by Javierrocadev (Cards/Javierrocadev_terrible-stingray-70) - gradient header that grows on hover */
+.mm-kpi, .mm-expert { position: relative; overflow: hidden; }
+.mm-kpi::before, .mm-expert::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px; z-index: 0; pointer-events: none;
+  background: linear-gradient(40deg, #833ab4 0%, #fd1d1d 50%, #fcb045 100%); opacity: .75;
+  transition: height .5s ease, opacity .5s ease;
+}
+.mm-kpi:hover::before, .mm-expert:hover::before { height: 100%; opacity: .07; }
+.mm-kpi > *, .mm-expert > * { position: relative; z-index: 1; }
+.mm-expert.active::before { background: linear-gradient(40deg, var(--accent), #77ebeb); opacity: 1; }
