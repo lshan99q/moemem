@@ -1,0 +1,16 @@
+{
+  "name": "moemem-gateway",
+  "version": "4.0.0",
+  "description": "MoEMem v4.0 standalone OpenAI-compatible proxy gateway, memory lifecycle runtime, and WebUI",
+  "type": "module",
+  "bin": {
+    "moemem-gateway": "./bin/moemem-gateway.js"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node ./bin/moemem-gateway.js",
+    "test": "node --test test/*.test.js"
+  }
+}

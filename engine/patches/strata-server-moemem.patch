@@ -1,5 +1,5 @@
 --- server.py.bak-moemem	2026-12-24 11:39:45.826602284 +0800
-+++ server.py	2026-12-25 08:42:54.863892010 +0800
++++ server.py	2026-12-26 16:52:52.277771192 +0800
 @@ -33,6 +33,7 @@
  
  import argparse
@@ -19,7 +19,7 @@
  class StrataEngine:
      """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
      `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
-@@ -1495,6 +1500,95 @@
+@@ -1495,6 +1500,124 @@
              if time.time() > deadline:
                  raise EngineDied("the engine did not answer the VRAM command")
  
@@ -91,7 +91,36 @@
 +        return {"version": out.get("version", ""), "layers": layers, "layer_list": layer_list,
 +                "rank": as_int("rank"), "hidden": as_int("hidden"), "bytes": as_int("bytes"),
 +                "loaded": as_int("loaded") == 1, "capture": as_int("capture") == 1,
++                "per_request_toggle": as_int("per_request_toggle") == 1,
++                "req_enabled": as_int("req_enabled", 1) == 1,
 +                "activation": out.get("activation", "silu"), "max_tokens": as_int("max_tokens", 128)}
++
++    def memory_set_request_enabled(self, enabled: bool) -> bool:
++        """Per-request 0ms toggle (MEMREQ 0|1) with prefix-slot cache isolation.
++        Returns True when the engine toggled state; degrades safely on older engines."""
++        want = bool(enabled)
++        if getattr(self, "_memory_req_supported", True) is False:
++            return False
++        cur = getattr(self, "_memory_req_enabled", None)
++        if cur is not None and cur == want:
++            return False
++        try:
++            self._memory_command(f"MEMREQ {1 if want else 0}", timeout=5.0)
++        except (MemoryNotEnabled, ValueError):
++            self._memory_req_supported = False
++            return False
++        except ModelBusy:
++            return False
++        changed = (cur is None) or (cur != want)
++        self._memory_req_enabled = want
++        # Prefix KV cache isolation on server.py slot router: never reuse a slot
++        # whose cached prefix was built under the opposite use_memory mode.
++        if changed and hasattr(self, "slot_prompt") and isinstance(self.slot_prompt, list):
++            busy = getattr(self, "slot_busy", [False] * len(self.slot_prompt))
++            for idx in range(len(self.slot_prompt)):
++                if idx < len(busy) and not busy[idx]:
++                    self.slot_prompt[idx] = []
++        return changed
 +
 +    def memory_load(self, path: str) -> dict:
 +        """POST /v1/memory/reload: MEMLOAD <path> -> {"ok": true, "version", "bytes", "ms"}."""
@@ -115,7 +144,18 @@
      def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
          """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
          (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
-@@ -4565,6 +4659,83 @@
+@@ -2908,6 +3031,10 @@
+             raise EngineDied("the engine is unavailable; this request was not sent")
+         bias_api.validate_request(sampling or {}, self, None)
+         refuse_for_split(self, sampling or {})
++        if isinstance(sampling, dict) and "moemem_use_memory" in sampling:
++            self.memory_set_request_enabled(bool(sampling.get("moemem_use_memory", True)))
++        elif getattr(self, "_memory_req_enabled", None) is False:
++            self.memory_set_request_enabled(True)
+         if getattr(self, "batch", 0):
+             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+             return
+@@ -4565,6 +4692,83 @@
  INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
  
  
@@ -199,7 +239,7 @@
  class Service:
      def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                   vision: Vision | None = None, sampling_defaults: dict | None = None,
-@@ -5470,6 +5641,78 @@
+@@ -5470,6 +5674,78 @@
                  ctl.release()
              self.fifo.release()
  
@@ -278,7 +318,7 @@
      def _say_died(self, e: Exception) -> None:
          """The server window's line for an engine that died (or was ended, #481) in the middle of a request."""
          note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
-@@ -6025,6 +6268,10 @@
+@@ -6025,6 +6301,10 @@
          """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
          the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
          prompt; with thinking, Service.run writes it once the thinking is over."""
@@ -289,7 +329,7 @@
          # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
          # between pictures and raise ClientGone
          # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
-@@ -8323,6 +8570,19 @@
+@@ -8323,6 +8603,19 @@
              elif path == "/v1/status":
                  if self._authorized():
                      self._json(200, svc.v1_status())
@@ -309,7 +349,7 @@
              else:
                  self._json(404, {"error": {"message": "not found"}})
  
-@@ -8427,6 +8687,36 @@
+@@ -8427,6 +8720,36 @@
                          result = "loaded"
                      self._json(200, {"status": result, **svc.v1_status()})
                      return

@@ -1,0 +1,28 @@
+{
+  "name": "dsh-moemem-toggle",
+  "version": "4.0.0",
+  "description": "Ultra-thin MoEMem v4.0 toggle plugin for DSH (zero SQLite, zero scheduler; injects moemem request controls)",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./shared": "./src/shared.js",
+    "./client": "./src/client.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

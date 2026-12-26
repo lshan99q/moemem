@@ -38,10 +38,10 @@ index 4e394a9..37ea2a7 100644
      /// PER LAYER: `[0, n_embd)` the attention half's `block_out`, `[n_embd, 2*n_embd)` the MoE half's, the two
 diff --git a/engine/include/strata/kernels/memory_expert.hpp b/engine/include/strata/kernels/memory_expert.hpp
 new file mode 100644
-index 0000000..68f4ea5
+index 0000000..bafcada
 --- /dev/null
 +++ b/engine/include/strata/kernels/memory_expert.hpp
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,110 @@
 +#pragma once
 +
 +// Memory expert (MoEMem): a per-layer learned residual adapter applied to the
@@ -85,6 +85,8 @@ index 0000000..68f4ea5
 +
 +void memory_expert_set_capture(bool on);
 +bool memory_expert_capture_enabled();
++bool memory_expert_set_req_enabled(bool on, std::string& err);
++bool memory_expert_req_enabled();
 +
 +// Apply the memory expert for `layer` to `rows` activations of width `hidden`
 +// (row-major, contiguous).  When `capture` is true the input is also copied
@@ -131,6 +133,8 @@ index 0000000..68f4ea5
 +inline void memory_expert_register_device(int, int, int) {}
 +inline void memory_expert_set_capture(bool) {}
 +inline bool memory_expert_capture_enabled() { return false; }
++inline bool memory_expert_set_req_enabled(bool, std::string&) { return true; }
++inline bool memory_expert_req_enabled() { return false; }
 +inline bool memory_expert_apply(int, float*, long long, int, void*, bool) {
 +    return true;
 +}
@@ -353,10 +357,10 @@ index 11af2ba..885e90f 100644
  __device__ __forceinline__ void w8a8_cp_async16(void* smem_dst, const void* gmem_src) {
 diff --git a/engine/src/kernels/cuda/memory_expert.cu b/engine/src/kernels/cuda/memory_expert.cu
 new file mode 100644
-index 0000000..77e9bf6
+index 0000000..9118c11
 --- /dev/null
 +++ b/engine/src/kernels/cuda/memory_expert.cu
-@@ -0,0 +1,1480 @@
+@@ -0,0 +1,1516 @@
 +// src/kernels/cuda/memory_expert.cu - MoEMem memory-expert adapter (CUDA/HIP).
 +//
 +// Per-layer learned residual on the block input activation:
@@ -413,6 +417,7 @@ index 0000000..77e9bf6
 +    bool loaded = false;
 +    bool capture = false;
 +    bool disabled = false;
++    bool req_enabled = true;   // per-request 0ms toggle via MEMREQ 0|1
 +    bool head_only = false;
 +    bool prompt_gate = false;
 +    float skip_threshold = 0.01f;
@@ -444,6 +449,7 @@ index 0000000..77e9bf6
 +    float* capture_scratch = nullptr; // [max_capture_tokens, hidden]
 +    int* capture_count = nullptr;  // [(hi-lo)] device-resident row counts
 +    int* capture_flag = nullptr;   // device-resident 0/1, read by the kernel (graph-safe)
++    int* apply_flag = nullptr;     // device-resident 0/1, per-request MEMREQ toggle (graph-safe)
 +    int* capture_slot = nullptr;   // [(hi-lo)] per-launch reserved start row (-1 = none)
 +    int* capture_take = nullptr;   // [(hi-lo)] per-launch reserved row count
 +    int scratch_rows = 0;          // preallocated max rows per chunk (graph-safe)
@@ -1069,6 +1075,9 @@ index 0000000..77e9bf6
 +        if (!cuda_ok(cudaMalloc((void**) &d.capture_flag, sizeof(int)), "cudaMalloc(capture_flag)", err)) return false;
 +        const int flag = g.capture ? 1 : 0;
 +        if (!cuda_ok(cudaMemcpy(d.capture_flag, &flag, sizeof(int), cudaMemcpyHostToDevice), "copy capture_flag", err)) return false;
++        if (!cuda_ok(cudaMalloc((void**) &d.apply_flag, sizeof(int)), "cudaMalloc(apply_flag)", err)) return false;
++        const int aflag = (!g.disabled && g.req_enabled) ? 1 : 0;
++        if (!cuda_ok(cudaMemcpy(d.apply_flag, &aflag, sizeof(int), cudaMemcpyHostToDevice), "copy apply_flag", err)) return false;
 +        if (!cuda_ok(cudaMalloc((void**) &d.capture_slot, L * sizeof(int)), "cudaMalloc(capture_slot)", err)) return false;
 +        if (!cuda_ok(cudaMemset(d.capture_slot, 0xff, L * sizeof(int)), "memset(capture_slot)", err)) return false;
 +        if (!cuda_ok(cudaMalloc((void**) &d.capture_take, L * sizeof(int)), "cudaMalloc(capture_take)", err)) return false;
@@ -1088,6 +1097,16 @@ index 0000000..77e9bf6
 +        if (d.capture_flag == nullptr) continue;
 +        HostDeviceGuard guard(d.dev);
 +        if (!cuda_ok(cudaMemcpy(d.capture_flag, &flag, sizeof(int), cudaMemcpyHostToDevice), "copy capture_flag", err)) return false;
++    }
++    return true;
++}
++
++bool sync_apply_flags_locked(std::string& err) {
++    const int flag = (!g.disabled && g.req_enabled) ? 1 : 0;
++    for (auto& d : g_devs) {
++        if (d.apply_flag == nullptr) continue;
++        HostDeviceGuard guard(d.dev);
++        if (!cuda_ok(cudaMemcpy(d.apply_flag, &flag, sizeof(int), cudaMemcpyHostToDevice), "copy apply_flag", err)) return false;
 +    }
 +    return true;
 +}
@@ -1228,7 +1247,7 @@ index 0000000..77e9bf6
 +                                                  const __half* __restrict__ gate_w,
 +                                                  const float* __restrict__ gate_b,
 +                                                  int hidden, float inv_sqrt_hidden, float threshold,
-+                                                  int apply, long long row_offset,
++                                                  int apply, const int* __restrict__ apply_flag, long long row_offset,
 +                                                  const int* __restrict__ cap_slot,
 +                                                  const int* __restrict__ cap_take,
 +                                                  float* __restrict__ cap,
@@ -1259,7 +1278,11 @@ index 0000000..77e9bf6
 +            }
 +        }
 +    }
-+    if (!apply) return;
++    const bool apply_now = (apply != 0) && (apply_flag == nullptr || *apply_flag != 0);
++    if (!apply_now) {
++        if (tid == 0) gate_buf[local_row] = -1.0f;
++        return;
++    }
 +
 +    float gate = 0.0f;
 +    if (prompt_gate != nullptr) {
@@ -1600,6 +1623,12 @@ index 0000000..77e9bf6
 +}
 +bool memory_expert_capture_enabled() { return g.capture; }
 +
++bool memory_expert_set_req_enabled(bool on, std::string& err) {
++    g.req_enabled = on;
++    return sync_apply_flags_locked(err);
++}
++bool memory_expert_req_enabled() { return g.configured && !g.disabled && g.req_enabled; }
++
 +bool memory_expert_prefill_active(int layer) {
 +    // Always true for configured layers so that the launch is present in captured
 +    // decode graphs; the kernel reads the device-resident capture flag and the
@@ -1675,7 +1704,7 @@ index 0000000..77e9bf6
 +            float* x_chunk = x + (size_t) row_off * (size_t) hidden;
 +            memory_expert_gate_capture_kernel<<<(unsigned) chunk_rows, kBlock, 0, cs>>>(
 +                x_chunk, dl.gate_w, dl.gate_b, hidden, inv_sqrt_h, g.skip_threshold,
-+                apply ? 1 : 0, row_off, cap_slot, cap_take, cap, d->gate_buf,
++                apply ? 1 : 0, d->apply_flag, row_off, cap_slot, cap_take, cap, d->gate_buf,
 +                layer, dbg, prompt_gate);
 +            if (apply) {
 +                const int row_tiles = (chunk_rows + kTileR - 1) / kTileR;
@@ -1715,8 +1744,19 @@ index 0000000..77e9bf6
 +        response = "MEMINFO version=" + g.version + " layers=" + format_layers(g.layers) +
 +                   " rank=" + std::to_string(g.rank) + " hidden=" + std::to_string(g.hidden) +
 +                   " bytes=" + std::to_string(g.bytes) + " loaded=" + (g.loaded ? "1" : "0") +
-+                   " capture=" + (g.capture ? "1" : "0") + " activation=" + g.activation +
++                   " capture=" + (g.capture ? "1" : "0") + " per_request_toggle=1" +
++                   " req_enabled=" + std::string(g.req_enabled ? "1" : "0") + " activation=" + g.activation +
 +                   " max_tokens=" + std::to_string(g.max_capture_tokens);
++        return true;
++    }
++    if (cmd.rfind("MEMREQ ", 0) == 0) {
++        if (busy) { response = "MERR busy"; return true; }
++        const std::string arg = trim(cmd.substr(7));
++        if (arg != "0" && arg != "1") { response = "MERR MEMREQ expects 0 or 1"; return true; }
++        g.req_enabled = (arg == "1");
++        std::string err;
++        if (!sync_apply_flags_locked(err)) { response = "MERR " + err; return true; }
++        response = std::string("MEMREQ enabled=") + (g.req_enabled ? "1" : "0");
 +        return true;
 +    }
 +    if (cmd.rfind("MEMLOAD ", 0) == 0) {
@@ -1995,7 +2035,7 @@ index bbb2e6e..0643209 100644
  }  // namespace strata::prefill
 -
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 6aedc6f..6b482c3 100644
+index 6aedc6f..612273a 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -37,6 +37,7 @@
@@ -2104,14 +2144,25 @@ index 6aedc6f..6b482c3 100644
              (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
              std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
                                   "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
-@@ -26519,6 +26558,43 @@ int main(int argc, char** argv) {
+@@ -26519,6 +26558,54 @@ int main(int argc, char** argv) {
                  std::fflush(stdout);
                  continue;
              }
-+            if (line.rfind("MEM", 0) == 0) {   // MoEMem: MEMINFO / MEMLOAD / MEMCAPTURE / MEMFLUSH
++            if (line.rfind("MEM", 0) == 0) {   // MoEMem: MEMINFO / MEMLOAD / MEMREQ / MEMCAPTURE / MEMFLUSH
++                static bool mem_req_cached = true;
++                static bool mem_req_cached_init = false;
++                if (!mem_req_cached_init) {
++                    mem_req_cached = strata::kernels::memory_expert_req_enabled();
++                    mem_req_cached_init = true;
++                }
 +                std::string mresp;
 +                if (strata::kernels::memory_expert_command(line, mresp, batch_on())) {
-+                    if (mresp.rfind("MEMLOADED ", 0) == 0) {
++                    const bool is_memload = (mresp.rfind("MEMLOADED ", 0) == 0);
++                    const bool is_memreq = (mresp.rfind("MEMREQ ", 0) == 0);
++                    const bool mem_now = strata::kernels::memory_expert_req_enabled();
++                    const bool mem_toggled = is_memreq && (mem_now != mem_req_cached);
++                    if (is_memload || mem_toggled) {
++                        if (is_memreq) mem_req_cached = mem_now;
 +                        // MoEMem: weights changed in place, so invalidate live/parked/slot prefix
 +                        // caches whose KV/GDN states were computed under the previous weights.
 +                        df2.reset();
@@ -2136,8 +2187,8 @@ index 6aedc6f..6b482c3 100644
 +                                ++n_slots;
 +                            }
 +                        }
-+                        std::fprintf(stderr, "strata serve: MEMLOAD invalidated prefix caches (parked=%zu, slots=%zu)\n",
-+                                     n_parked, n_slots);
++                        std::fprintf(stderr, "strata serve: %s invalidated prefix caches (mem_enabled=%d, parked=%zu, slots=%zu)\n",
++                                     is_memload ? "MEMLOAD" : "MEMREQ", mem_now ? 1 : 0, n_parked, n_slots);
 +                    }
 +                    std::printf("%s\n", mresp.c_str());
 +                    std::fflush(stdout);
@@ -2148,7 +2199,7 @@ index 6aedc6f..6b482c3 100644
              // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
              // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
              if (!adapt_tick(true)) {
-@@ -27496,10 +27572,13 @@ int main(int argc, char** argv) {
+@@ -27496,10 +27583,13 @@ int main(int argc, char** argv) {
              }
              int64_t resume = 0;
              bool from_live = false;
@@ -2164,7 +2215,7 @@ index 6aedc6f..6b482c3 100644
  #endif
                  if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                  for (const ConvCheckpoint& c : checks)
-@@ -27515,9 +27594,9 @@ int main(int argc, char** argv) {
+@@ -27515,9 +27605,9 @@ int main(int argc, char** argv) {
              int lent_slot = -1;
              int64_t moved_in = -1;
  #ifdef STRATA_WITH_LOOP
@@ -2176,7 +2227,7 @@ index 6aedc6f..6b482c3 100644
  #endif
                  for (int b = 0; b < (int) bs.size(); ++b) {
                      if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
-@@ -27543,7 +27622,7 @@ int main(int argc, char** argv) {
+@@ -27543,7 +27633,7 @@ int main(int argc, char** argv) {
              ConvCheckpoint::PromptPlan resume_plan;
              int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
              const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
@@ -2185,7 +2236,7 @@ index 6aedc6f..6b482c3 100644
                  for (int b = 0; b < (int) bs.size(); ++b) {
                      const BSlot& sl = bs[(size_t) b];
                      const bool idle_source = !sl.active && sl.cached;
-@@ -29131,6 +29210,7 @@ int main(int argc, char** argv) {
+@@ -29131,6 +29221,7 @@ int main(int argc, char** argv) {
              // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
              static const bool no_short = ::strata::program::RuntimeConfig::value("STRATA_CKPT_REREAD") != nullptr;
              int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
@@ -2193,7 +2244,7 @@ index 6aedc6f..6b482c3 100644
              if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
                  short_read_off_once = false;
                  req_short_read = 0;
-@@ -30238,6 +30318,7 @@ int main(int argc, char** argv) {
+@@ -30238,6 +30329,7 @@ int main(int argc, char** argv) {
                  // the first run of a BGEN with co-reads: the waiting prompts are read in the same layer-major pass
                  bool co_tried = false;
                  auto co_run = [&](int64_t q, int64_t r, std::string& ce) -> bool {
@@ -2201,7 +2252,7 @@ index 6aedc6f..6b482c3 100644
                      using PSeg = strata::prefill::Prefill::Seg;
                      std::vector<PSeg> segs;
                      PSeg lead;
-@@ -30267,6 +30348,7 @@ int main(int argc, char** argv) {
+@@ -30267,6 +30359,7 @@ int main(int argc, char** argv) {
                          return ok;
                      };
                      auto run_lead = [&]() {
@@ -2209,7 +2260,7 @@ index 6aedc6f..6b482c3 100644
  #ifdef STRATA_WITH_LOOP
                          if (req_la.loaded())
                              sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-@@ -30444,6 +30526,7 @@ int main(int argc, char** argv) {
+@@ -30444,6 +30537,7 @@ int main(int argc, char** argv) {
                  };
                  bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                  auto run = [&](int64_t q, int64_t r) -> bool {
@@ -2217,7 +2268,7 @@ index 6aedc6f..6b482c3 100644
                      if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                      if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                      bool run_ok;
-@@ -30493,6 +30576,7 @@ int main(int argc, char** argv) {
+@@ -30493,6 +30587,7 @@ int main(int argc, char** argv) {
                  // what else is on the GPU).
                  bool last_conc_green = false;
                  auto run_conc = [&](int64_t q, int64_t r) -> bool {

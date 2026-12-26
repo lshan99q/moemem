@@ -84,7 +84,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 RELOAD_ATTEMPTS = 3
 RELOAD_RETRY_SLEEP_S = 0.5
-TRAINABLE_MODES = ("digest", "train", "full")
+TRAINABLE_MODES = ("digest", "train", "full", "bootstrap")
 ANSWER_MAX_TOKENS = 64
 MIN_ANSWER_CHARS = 2
 MEMORY_ALIGN_TOKENS = 256
@@ -259,6 +259,8 @@ class Pipeline:
                 return self._run_digest_mode()
             if self.mode == "train":
                 return self._run_train_mode()
+            if self.mode == "bootstrap":
+                return self._run_bootstrap_mode()
             return self._run_full_mode()
         except TrainingCancelled as exc:
             return self._handle_cancel(
@@ -295,6 +297,71 @@ class Pipeline:
     def _run_train_mode(self) -> int:
         fields = self._run_train_phase()
         result = {"ok": True, "mode": "train", **fields}
+        self._finish_result(result)
+        self._emit_result_event(result)
+        return 0
+
+    def _run_bootstrap_mode(self) -> int:
+        from . import bootstrap as bootstrap_mod
+
+        boot_job = self.job.get("bootstrap")
+        if not isinstance(boot_job, dict):
+            boot_job = {}
+        prior_rows = bootstrap_mod.load_bootstrap_prior(boot_job.get("prior_path"))
+        errors = bootstrap_mod.validate_bootstrap_rows(prior_rows)
+        if errors:
+            raise PipelineError(f"invalid bootstrap prior dataset: {errors[0]}")
+        engine = dict(DEFAULT_ENGINE)
+        raw_engine = self.job.get("engine")
+        if isinstance(raw_engine, Mapping):
+            for key, value in raw_engine.items():
+                if value is not None:
+                    engine[key] = value
+        output_path = Path(
+            str(boot_job.get("output") or (self.state_dir / "memory_v0_bootstrap.safetensors"))
+        ).expanduser()
+        version = str(boot_job.get("version") or "v0")
+        if bool(boot_job.get("fallback_zero")):
+            bootstrap_mod.create_zero_bootstrap_safetensors(
+                output_path,
+                layers=engine.get("memory_layers") or "20-35",
+                rank=_as_int(engine.get("memory_rank"), 64),
+                hidden=_as_int(boot_job.get("hidden"), 2048),
+                base_model=str(engine.get("base_model") or self.model),
+                version=version,
+            )
+            fields = {
+                "output": str(output_path),
+                "version": version,
+                "bytes": int(output_path.stat().st_size),
+                "layers": str(engine.get("memory_layers") or "20-35"),
+                "rank": _as_int(engine.get("memory_rank"), 64),
+                "prior_samples": len(prior_rows),
+                "fallback_zero": True,
+            }
+        else:
+            dataset_dir = self.state_dir / "capture" / self._safe_id / "bootstrap_dataset"
+            dataset_dir.mkdir(parents=True, exist_ok=True)
+            from . import augment
+            augment.write_jsonl(dataset_dir / "train.jsonl", prior_rows)
+            synth_train_job = {
+                "trainer": "e2e-v3",
+                "model_path": boot_job.get("model_path", ""),
+                "augmented_dataset": str(dataset_dir),
+                "output": str(output_path),
+                "checkpoint": str(self.state_dir / "bootstrap_checkpoint.safetensors"),
+                "version": version,
+                "bootstrap_replay_ratio": 0.0,
+                "memories": [{"id": "bootstrap-prior", "summary": "Bootstrap Prior v0"}],
+            }
+            settings_raw = dict(DEFAULT_SETTINGS)
+            job_settings = self.job.get("settings")
+            if isinstance(job_settings, Mapping):
+                settings_raw.update(job_settings)
+            settings_raw["bootstrap_replay_ratio"] = 0.0
+            fields = self._run_e2e_train_phase(synth_train_job["memories"], synth_train_job, settings_raw)
+            fields["prior_samples"] = len(prior_rows)
+        result = {"ok": True, "mode": "bootstrap", **fields}
         self._finish_result(result)
         self._emit_result_event(result)
         return 0
@@ -468,6 +535,19 @@ class Pipeline:
             heldout_rows = list(dataset["heldout"])
             generic_rows = list(dataset["generic"])
         self._raise_if_cancelled("cancelled after v3 augmentation")
+
+        # V4 §4.5: automatically mix 5%~10% bootstrap prior replay into daily training.
+        from . import bootstrap as bootstrap_mod
+        replay_ratio = _as_float(
+            train_job.get("bootstrap_replay_ratio", settings_raw.get("bootstrap_replay_ratio", bootstrap_mod.DEFAULT_BOOTSTRAP_REPLAY_RATIO)),
+            bootstrap_mod.DEFAULT_BOOTSTRAP_REPLAY_RATIO,
+        )
+        if replay_ratio > 0.0:
+            prior_rows = bootstrap_mod.load_bootstrap_prior(train_job.get("bootstrap_prior_path"))
+            if prior_rows:
+                train_rows = bootstrap_mod.mix_bootstrap_replay(
+                    train_rows, prior_rows, ratio=replay_ratio, seed=int(settings.seed)
+                )
 
         model_path = str(settings.model_path)
         if not Path(model_path).expanduser().exists():
