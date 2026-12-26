@@ -1,14 +1,28 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>MoEMem v4.1 独立记忆网关管理面板</title>
+  <title>MoEMem v4.1 · 记忆网关</title>
   <link rel="stylesheet" href="/ui/style.css">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('moemem.theme');
+        if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <div id="app">
-    <div class="mm-loading-screen"><svg class="mm-ring" viewBox="0 0 66 66" aria-hidden="true"><circle class="path" stroke="url(#g)" r="20" cy="33" cx="33" stroke-width="2" fill="transparent"></circle><linearGradient id="g"><stop stop-color="#6c8cff" offset="0%"></stop><stop stop-opacity="0" stop-color="#77ebeb" offset="100%"></stop></linearGradient></svg><div>正在连接 MoEMem 网关…</div></div>
+    <div class="mm-loading-screen">
+      <svg class="mm-ring" viewBox="0 0 66 66" aria-hidden="true">
+        <circle class="path" stroke="url(#mm-g)" r="20" cy="33" cx="33" stroke-width="2" fill="transparent"></circle>
+        <linearGradient id="mm-g"><stop stop-color="#f2a93b" offset="0%"></stop><stop stop-opacity="0" stop-color="#f2a93b" offset="100%"></stop></linearGradient>
+      </svg>
+      <div class="mm-loading-text">正在连接 MoEMem 网关…</div>
+    </div>
   </div>
   <script type="module" src="/ui/app.js"></script>
 </body>

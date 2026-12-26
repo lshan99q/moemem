@@ -1,34 +1,98 @@
 /**
- * MoEMem v4.1 standalone admin panel: left navigation + 4 hash-routed pages
- * (#dashboard / #experts / #ledger / #settings). Zero DSH host/loader dependency,
- * zero CDN: morphicons is served from /ui/vendor/morphicons/ with static SVG fallback.
+ * MoEMem v4.1 · 独立管理面板（左侧导航 + 四页哈希路由）。
+ * Zero DSH host/loader dependency, zero CDN: morphicons is served from
+ * /ui/vendor/morphicons/ with a static SVG fallback; visual language adapted
+ * from Uiverse Galaxy (MIT). No network URLs live in this file.
  */
 const API_BASE = '/api/moemem';
 const CATEGORIES = ['人物与关系', '偏好与习惯', '长期背景与项目', '待消化队列'];
 const TOKEN_KEY = 'moemem.gateway.token';
+const THEME_KEY = 'moemem.theme';
 const PAGES = [
   { id: 'dashboard', label: '仪表盘', icon: 'grid' },
-  { id: 'experts', label: '记忆专家', icon: 'brain' },
+  { id: 'experts', label: '记忆专家', icon: 'users' },
   { id: 'ledger', label: '记忆台账', icon: 'book' },
   { id: 'settings', label: '设置', icon: 'sliders' },
 ];
 const ICON_D = {
   grid: 'M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z',
-  brain: 'M12 3a4 4 0 0 0-4 4v1a4 4 0 0 0 0 8v1a4 4 0 0 0 8 0v-1a4 4 0 0 0 0-8V7a4 4 0 0 0-4-4z M12 3v18',
-  book: 'M4 4h12a4 4 0 0 1 4 4v12H8a4 4 0 0 1-4-4z M8 8h8',
-  sliders: 'M4 6h10 M18 6h2 M4 12h4 M12 12h8 M4 18h12 M20 18h0',
+  diamond: 'M12 2l10 10-10 10L2 12z',
+  users: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75',
+  sparkle: 'M12 2l1.8 5.6L19.5 9l-5.7 1.4L12 16l-1.8-5.6L4.5 9l5.7-1.4z M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9z',
+  book: 'M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z',
+  doc: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 13h8 M8 17h5',
+  sliders: 'M21 4h-7 M10 4H3 M21 12h-9 M8 12H3 M21 20h-5 M12 20H3 M14 2v4 M8 10v4 M16 18v4',
+  menu: 'M4 6h16 M4 12h16 M4 18h16',
   chevDown: 'M6 9l6 6 6-6',
-  chevUp: 'M6 15l6-6 6 6',
+  chevUp: 'M18 15l-6-6-6 6',
   plus: 'M12 5v14 M5 12h14',
   close: 'M18 6L6 18 M6 6l12 12',
-  diamond: 'M12 3l9 9-9 9-9-9z',
-  sparkle: 'M12 3v4 M12 17v4 M3 12h4 M17 12h4 M7 7l2 2 M15 15l2 2 M15 9l2-2 M7 17l2-2',
-  doc: 'M4 4h16v16H4z M8 9h8 M8 13h5',
-  menu: 'M4 6h16 M4 12h16 M4 18h16',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M21 21l-4.3-4.3',
+  star: 'M12 3l2.7 5.8 6.3.8-4.6 4.3 1.2 6.1L12 17l-5.6 3 1.2-6.1L3 9.6l6.3-.8z',
+  edit: 'M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7 M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4z',
+  trash: 'M3 6h18 M8 6V4h8v2 M19 6l-1 14H6L5 6 M10 11v6 M14 11v6',
+  rotate: 'M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5',
+  download: 'M12 3v12 M7 10l5 5 5-5 M5 21h14',
+  upload: 'M12 21V9 M7 14l5-5 5 5 M5 3h14',
+  moon: 'M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z',
+  sun: 'M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z M12 1v2 M12 21v2 M4.2 4.2l1.4 1.4 M18.4 18.4l1.4 1.4 M1 12h2 M21 12h2 M4.2 19.8l1.4-1.4 M18.4 5.6l1.4-1.4',
+  activity: 'M22 12h-4l-3 9L9 3l-3 9H2',
+  pause: 'M9 4v16 M15 4v16',
+  play: 'M6 3l14 9-14 9z',
+  brain: 'M12 3a4 4 0 0 0-4 4v1a4 4 0 0 0 0 8v1a4 4 0 0 0 8 0v-1a4 4 0 0 0 0-8V7a4 4 0 0 0-4-4z M12 3v18',
 };
-const NAV_ALT = { grid: 'diamond', brain: 'sparkle', book: 'doc', sliders: 'menu' };
-const SPINNER = '<svg class="mm-ring" viewBox="0 0 66 66" aria-hidden="true"><circle class="path" stroke="url(#mm-grad)" r="20" cy="33" cx="33" stroke-width="2" fill="transparent"></circle><linearGradient id="mm-grad"><stop stop-opacity="1" stop-color="#6c8cff" offset="0%"></stop><stop stop-opacity="0" stop-color="#77ebeb" offset="100%"></stop></linearGradient></svg>';
-const DIAMONDS = '<span class="mm-diamonds" title="运行中"><i></i><i></i><i></i></span>';
+const NAV_ALT = { grid: 'diamond', users: 'sparkle', book: 'doc', sliders: 'menu' };
+const AVATAR_GRADS = [
+  'linear-gradient(135deg,#e9982e,#b8650b)',
+  'linear-gradient(135deg,#5b8def,#2f5bc4)',
+  'linear-gradient(135deg,#48b58a,#1f7a58)',
+  'linear-gradient(135deg,#d06a7a,#9a3f57)',
+  'linear-gradient(135deg,#9a7be0,#5d43a8)',
+  'linear-gradient(135deg,#4db6c9,#2a7d90)',
+];
+const EVENT_LABELS = {
+  sleep_started: ['开始睡眠整理', 'accent'],
+  sleep_finished: ['睡眠巩固完成', 'ok'],
+  sleep_wake_requested: ['睡眠被请求唤醒', 'warn'],
+  train_done: ['权重训练完成', 'ok'],
+  train_warning: ['训练警告', 'warn'],
+  train_rejected: ['训练权重被拒绝', 'err'],
+  train_cancelled: ['训练已取消', '' ],
+  digest_done: ['记忆消化完成', 'ok'],
+  digest_merged: ['合并记忆', 'accent'],
+  digest_reinforce: ['强化记忆', 'accent'],
+  digest_add: ['新增记忆', 'accent'],
+  digest_update: ['更新记忆', 'accent'],
+  digest_noop: ['消化无变更', ''],
+  job_started: ['任务启动', 'accent'],
+  job_finished: ['任务完成', 'ok'],
+  digest_cancelled: ['消化已取消', ''],
+  memory_added: ['新增记忆', 'accent'],
+  memory_updated: ['更新记忆', 'accent'],
+  memory_pinned: ['固定记忆', 'accent'],
+  memory_unpinned: ['取消固定', 'accent'],
+  memory_forgotten: ['忘记记忆', ''],
+  memory_confirmed: ['确认内化', 'ok'],
+  memory_rejected: ['拒绝记忆', ''],
+  expert_created: ['创建记忆专家', 'accent'],
+  expert_activated: ['切换记忆专家', 'accent'],
+  config_updated: ['更新网关设置', ''],
+  bootstrap_initialized: ['初始化白模 v0', 'accent'],
+  reset_to_bootstrap: ['重置到白模 v0', 'warn'],
+  paused: ['暂停自动学习', 'warn'],
+  resumed: ['恢复自动学习', 'ok'],
+  incognito_on: ['开启无痕模式', 'warn'],
+  incognito_off: ['退出无痕模式', 'ok'],
+  backup_created: ['创建备份', ''],
+  snapshot_exported: ['导出权重快照', ''],
+  snapshot_rollback: ['回滚权重快照', 'warn'],
+  engine_reloaded: ['重载引擎权重', ''],
+  recall_mode_updated: ['更新召回模式', ''],
+  job_failed: ['任务失败', 'err'],
+  cancel_requested: ['请求取消任务', 'warn'],
+};
+const SPINNER = '<svg class="mm-ring" viewBox="0 0 66 66" aria-hidden="true"><circle class="path" stroke="url(#mm-grad)" r="20" cy="33" cx="33" stroke-width="2" fill="transparent"></circle><linearGradient id="mm-grad"><stop stop-color="#f2a93b" offset="0%"></stop><stop stop-opacity="0" stop-color="#f2a93b" offset="100%"></linearGradient></svg>';
+const DIAMONDS = '<span class="mm-diamonds" title="睡眠整理中"><i></i><i></i><i></i></span>';
 
 const state = {
   loading: true, error: null, status: null, stats: null, experts: null, memories: [], backup: null, events: [],
@@ -40,17 +104,17 @@ const state = {
 let toastTimer = null;
 let morph = null;
 const lastIcon = {};
-
 import('/ui/vendor/morphicons/dom.js').then((m) => { morph = m; }).catch(() => { morph = null; });
 
+/* ---------------- helpers ---------------- */
 function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-function ico(name, key, cls = '') {
+function ico(name, key, cls) {
   const prev = key ? lastIcon[key] : null;
   if (key) lastIcon[key] = name;
   const from = prev && prev !== name ? ' data-from="' + prev + '"' : '';
-  return '<svg class="mm-ico ' + cls + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" data-icon="' + name + '"' + from + '><path d="' + ICON_D[name] + '"/></svg>';
+  return '<svg class="mm-ico ' + (cls || '') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" data-icon="' + name + '"' + from + '><path d="' + ICON_D[name] + '"/></svg>';
 }
 function iconNode(name) { return [['path', { d: ICON_D[name] }]]; }
 function applyMorphs() {
@@ -62,7 +126,7 @@ function applyMorphs() {
       const m = morph.createMorph(svg.querySelector('path'), iconNode(from));
       if (m.set) m.set(iconNode(from));
       m.morphTo(iconNode(svg.dataset.icon));
-    } catch { /* static SVG fallback */ }
+    } catch (e) { /* static SVG fallback */ }
   });
   if (!morph || !morph.createMorph) return;
   document.querySelectorAll('.mm-nav-item').forEach((a) => {
@@ -70,9 +134,9 @@ function applyMorphs() {
     const name = svg && svg.dataset.icon;
     if (!name || !NAV_ALT[name]) return;
     let m;
-    try { m = morph.createMorph(svg.querySelector('path'), iconNode(name)); } catch { return; }
-    a.addEventListener('mouseenter', () => { try { m.morphTo(iconNode(NAV_ALT[name])); } catch { /* ignore */ } });
-    a.addEventListener('mouseleave', () => { try { m.morphTo(iconNode(name)); } catch { /* ignore */ } });
+    try { m = morph.createMorph(svg.querySelector('path'), iconNode(name)); } catch (e) { return; }
+    a.addEventListener('mouseenter', () => { try { m.morphTo(iconNode(NAV_ALT[name])); } catch (e) {} });
+    a.addEventListener('mouseleave', () => { try { m.morphTo(iconNode(name)); } catch (e) {} });
   });
 }
 function bytes(n) {
@@ -82,7 +146,7 @@ function bytes(n) {
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
   return (n / 1048576).toFixed(1) + ' MB';
 }
-function approxMB(rank) { return ((16 * (4 * rank * 2048 + 4100)) / 1048576 * 1.048576).toFixed(1); }
+function approxMB(rank) { return (16 * (4 * rank * 2048 + 4100) / 1e6).toFixed(1); }
 function dur(ms) {
   if (ms === null || ms === undefined || !Number.isFinite(Number(ms))) return '暂无记录';
   const n = Math.max(0, Number(ms));
@@ -98,6 +162,24 @@ function ftime(iso) {
   const p = (v) => String(v).padStart(2, '0');
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
+function shortTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (v) => String(v).padStart(2, '0');
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+function avatarGrad(name) {
+  const s = String(name || '?');
+  let h = 0;
+  for (let i = 0; i < s.length; i += 1) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return AVATAR_GRADS[h % AVATAR_GRADS.length];
+}
+function avatar(name, big) {
+  const ch = String(name || '?').trim().slice(0, 1).toUpperCase() || '?';
+  return '<span class="mm-avatar ' + (big ? 'mm-avatar-lg' : '') + '" style="background:' + avatarGrad(name) + '">' + esc(ch) + '</span>';
+}
+function currentTheme() { return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'; }
 function showToast(message, isError = false) {
   state.toast = { message, isError };
   clearTimeout(toastTimer);
@@ -112,7 +194,7 @@ async function api(method, endpoint, body) {
   const res = await fetch(API_BASE + endpoint, opts);
   const text = await res.text();
   let data = {};
-  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
+  try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { error: text }; }
   if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
   return data;
 }
@@ -128,29 +210,32 @@ function syncDrafts() {
       writeMode: st.writeMode || 'auto', recallMode: st.recallMode || 'context_fallback',
       sleepPolicy: st.sleepPolicy || 'reject', sleepRejectMessage: st.sleepRejectMessage || '',
       sleepQueueTimeoutMs: Number(st.sleepQueueTimeoutMs || 120000), capturePolicy: st.capturePolicy || 'all',
-      refineAgentTurns: Boolean(st.refineAgentTurns), idleMinutes: Number(st.frequency?.idleMinutes ?? 15),
-      scheduled: st.frequency?.scheduled || 'off', scheduledTime: st.frequency?.scheduledTime || '03:00',
+      refineAgentTurns: Boolean(st.refineAgentTurns), idleMinutes: Number(st.frequency && st.frequency.idleMinutes != null ? st.frequency.idleMinutes : 15),
+      scheduled: (st.frequency && st.frequency.scheduled) || 'off', scheduledTime: (st.frequency && st.frequency.scheduledTime) || '03:00',
     };
   }
   const bk = state.backup;
   if (bk && !state.backupDraft) {
     state.backupDraft = {
-      dir: bk.settings?.dir || '', keep: Number(bk.settings?.keep ?? 10), daily: Boolean(bk.settings?.daily),
-      namePattern: bk.settings?.namePattern || '{expert}_{version}_{date}_{time}.safetensors',
+      dir: (bk.settings && bk.settings.dir) || '', keep: Number((bk.settings && bk.settings.keep) != null ? bk.settings.keep : 10),
+      daily: Boolean(bk.settings && bk.settings.daily),
+      namePattern: (bk.settings && bk.settings.namePattern) || '{expert}_{version}_{date}_{time}.safetensors',
     };
     updatePreview();
   }
 }
-async function refreshAll({ silent = false } = {}) {
+async function refreshAll(options) {
+  const silent = options && options.silent;
   if (!silent && !state.status) { state.loading = true; render(); }
   try {
-    const [status, stats, experts, ledger, backup, events] = await Promise.all([
+    const results = await Promise.all([
       api('GET', '/status'), api('GET', '/stats'), api('GET', '/experts'), api('GET', '/ledger'),
       api('GET', '/backup'), api('GET', '/events?limit=40'),
     ]);
-    Object.assign(state, { status, stats, experts, backup });
-    state.memories = Array.isArray(ledger.items) ? ledger.items : [];
-    state.events = Array.isArray(events.items) ? events.items : [];
+    state.status = results[0]; state.stats = results[1]; state.experts = results[2];
+    state.backup = results[4];
+    state.memories = Array.isArray(results[3].items) ? results[3].items : [];
+    state.events = Array.isArray(results[5].items) ? results[5].items : [];
     state.error = null;
     syncDrafts();
   } catch (err) {
@@ -160,7 +245,8 @@ async function refreshAll({ silent = false } = {}) {
     render();
   }
 }
-async function runAction(key, fn, okMsg, { resetDrafts = false } = {}) {
+async function runAction(key, fn, okMsg, options) {
+  const resetDrafts = options && options.resetDrafts;
   state.busy = key; render();
   try {
     const res = await fn();
@@ -180,170 +266,347 @@ function updatePreview() {
   clearTimeout(previewTimer);
   previewTimer = setTimeout(async () => {
     try {
-      const pattern = state.backupDraft?.namePattern || '';
+      const pattern = (state.backupDraft && state.backupDraft.namePattern) || '';
       const res = await api('GET', '/backup/preview?pattern=' + encodeURIComponent(pattern));
       state.preview = res.preview || '';
       const el = document.getElementById('pattern-preview');
       if (el) el.textContent = state.preview;
-    } catch { /* ignore */ }
-  }, 220);
+    } catch (e) { /* ignore */ }
+  }, 200);
 }
 
-/* ---------------- pages ---------------- */
-function statusBar() {
+/* ---------------- page: dashboard ---------------- */
+function statusStrip() {
   const st = state.status || {};
   const ex = st.activeExpert;
   const sleeping = Boolean(st.sleeping);
-  const dot = sleeping ? DIAMONDS : '<span class="mm-dot ' + (st.engine?.reachable ? 'ready' : 'error') + '"></span>';
-  return '<div class="mm-statusbar"><div class="mm-row">' + dot +
-    '<strong>' + (ex ? '当前专家：' + esc(ex.name) + ' · Rank ' + esc(ex.rank) : '尚未创建记忆专家') + '</strong>' +
-    '<span class="mm-pill ' + (st.engine?.reachable ? 'ok' : 'err') + '">Strata ' + (st.engine?.reachable ? '在线' : '离线') + '</span>' +
-    (sleeping ? '<span class="mm-pill warn">睡眠整理中</span>' : '') + '</div>' +
+  const statusDot = sleeping
+    ? DIAMONDS
+    : '<span class="mm-dot ' + (st.engine && st.engine.reachable ? (st.paused ? 'paused' : 'ready') : 'error') + '"></span>';
+  const ver = state.stats && state.stats.activeExpert && state.stats.activeExpert.version;
+  const pills = '<span class="mm-pill ' + (st.engine && st.engine.reachable ? 'ok' : 'err') + '">Strata ' + (st.engine && st.engine.reachable ? '在线' : '离线') + '</span>'
+    + (sleeping ? '<span class="mm-pill warn">睡眠整理中</span>' : '')
+    + (st.incognito ? '<span class="mm-pill warn">无痕中</span>' : '')
+    + (st.paused ? '<span class="mm-pill">已暂停</span>' : '');
+  return '<div class="mm-status-strip"><div class="mm-status-main">' + statusDot +
+    '<div><div class="mm-status-label">当前专家</div>' +
+    '<div class="mm-status-expert">' + (ex ? esc(ex.name) + pills : '<span class="mm-muted">尚未创建记忆专家</span>') + '</div>' +
+    '<div class="mm-status-meta">' + (ex ? 'Rank ' + esc(ex.rank) + ' · ' + esc(ver || 'v0') + (st.engine && st.engine.version ? ' · engine ' + esc(st.engine.version) : '') : '前往「记忆专家」创建第一位专家') + '</div></div></div>' +
     '<div class="mm-row">' +
-    '<button class="mm-btn mm-btn-primary mm-btn-sm" data-act="consolidate" ' + ((!ex || state.busy || st.paused || sleeping || (st.pendingTurns ?? 0) === 0) ? 'disabled' : '') + '>立即整理记忆</button>' +
+    '<button class="mm-btn mm-btn-primary mm-btn-sm" data-act="consolidate" ' + ((!ex || state.busy || st.paused || sleeping || (st.pendingTurns || 0) === 0) ? 'disabled' : '') + '>立即整理记忆</button>' +
     '<button class="mm-btn mm-btn-sm ' + (st.incognito ? 'mm-btn-active' : '') + '" data-act="incognito">' + (st.incognito ? '退出无痕' : '无痕') + '</button>' +
     '<button class="mm-btn mm-btn-sm ' + (st.paused ? 'mm-btn-active' : '') + '" data-act="pause">' + (st.paused ? '恢复学习' : '暂停') + '</button>' +
     '</div></div>';
 }
+function pendingDrawerHtml() {
+  const stats = state.stats || {};
+  const items = Array.isArray(stats.pendingBrainItems) ? stats.pendingBrainItems : [];
+  const rows = items.length === 0
+    ? '<div class="mm-empty">当前没有待入脑记忆（所有活跃记忆均已巩固入权）</div>'
+    : '<div class="mm-list">' + items.map((m) => {
+      const w = Math.min(100, Math.max(8, Math.round((Number(m.strength || 1) / 3) * 100)));
+      return '<div class="mm-item"><div class="mm-item-top"><div class="mm-item-title">' + esc(m.summary) + '</div>' +
+        '<div class="mm-item-actions">' +
+        (m.entryGatePass ? '<span class="mm-pill ok">达标 · 待下次睡眠入脑</span>' : '<span class="mm-pill warn">观察中</span>') +
+        '<button class="mm-icon-btn ' + (m.pinned ? 'is-active' : '') + '" data-act="pin" data-id="' + esc(m.id) + '" data-pinned="' + (m.pinned ? 1 : 0) + '">' + ico('star', null) + (m.pinned ? '取消固定' : '快捷 Pin') + '</button>' +
+        '<button class="mm-icon-btn danger" data-act="forget" data-id="' + esc(m.id) + '">' + ico('trash', null) + '删除</button>' +
+        '</div></div>' +
+        '<div class="mm-meta"><span>重要性 <strong>' + esc(m.importance) + '/5</strong></span><span>提及 <strong>×' + esc(m.mentions) + '</strong></span>' +
+        '<span class="mm-strength"><span class="mm-strength-bar"><span class="mm-strength-fill" style="width:' + w + '%"></span></span>' + Number(m.strength || 1).toFixed(2) + '</span></div></div>';
+    }).join('') + '</div>';
+  return '<div class="mm-pending-drawer" id="pending-brain-drawer"><div class="mm-pending-head"><h3>待入脑记忆明细 · ' + items.length + ' 条</h3><button class="mm-btn mm-btn-ghost mm-btn-sm" data-act="toggle-pending">收起</button></div>' + rows + '</div>';
+}
+function feedHtml(events) {
+  if (!events || events.length === 0) return '<div class="mm-empty">暂无活动记录</div>';
+  return '<div class="mm-feed">' + events.slice(0, 8).map((e) => {
+    const info = EVENT_LABELS[e.type] || (String(e.type || '').replace(/^digest[_\s]/, 'digest_') in EVENT_LABELS ? EVENT_LABELS[String(e.type).replace(/^digest[_\s]/, 'digest_')] : (String(e.type || '').indexOf('digest') === 0 ? ['记忆消化', ''] : [e.type, '']));
+    const d = e.detail && typeof e.detail === 'object' ? e.detail : null;
+    let extra = '';
+    if (d) {
+      if (d.version) extra = ' · ' + d.version;
+      else if (d.name) extra = ' · ' + d.name;
+      else if (d.id && e.type.indexOf('expert_') === 0) extra = ' · ' + d.id;
+      if (typeof d.durationMs === 'number') extra += ' · ' + dur(d.durationMs);
+      if (typeof d.added === 'number') extra += ' · 新增 ' + d.added;
+    }
+    return '<div class="mm-feed-row"><span class="mm-feed-time">' + shortTime(e.at) + '</span><span class="mm-feed-dot ' + (info[1] || '') + '"></span><span class="mm-feed-text"><b>' + esc(info[0]) + '</b>' + esc(extra) + '</span></div>';
+  }).join('') + '</div>';
+}
 function pageDashboard() {
-  const st = state.status || {}; const stats = state.stats || {};
-  const ls = stats.lastSleep; const items = Array.isArray(stats.pendingBrainItems) ? stats.pendingBrainItems : [];
+  const st = state.status || {};
+  const stats = state.stats || {};
+  const ls = stats.lastSleep;
+  const ex = stats.activeExpert || st.activeExpert;
   const job = st.job || {};
   const raw = Number(job.progress || 0);
   const pct = Math.max(0, Math.min(100, raw <= 1 ? Math.round(raw * 100) : Math.round(raw)));
-  let drawer = '';
-  if (state.pendingExpanded) {
-    const rows = items.length === 0 ? '<div class="mm-empty">当前没有待入脑记忆</div>' : '<div class="mm-list">' + items.map((m) => {
-      const w = Math.min(100, Math.max(8, Math.round((Number(m.strength || 1) / 3) * 100)));
-      return '<div class="mm-item"><div class="mm-item-top"><div class="mm-item-title">' + esc(m.summary) + '</div><div class="mm-row">' +
-        (m.entryGatePass ? '<span class="mm-pill ok">达标 · 待下次睡眠入脑</span>' : '<span class="mm-pill warn">观察中</span>') +
-        '<button class="mm-btn mm-btn-sm ' + (m.pinned ? 'mm-btn-active' : '') + '" data-act="pin" data-id="' + esc(m.id) + '" data-pinned="' + (m.pinned ? 1 : 0) + '">' + (m.pinned ? '取消固定' : '快捷 Pin') + '</button>' +
-        '<button class="mm-btn mm-btn-sm mm-btn-danger" data-act="forget" data-id="' + esc(m.id) + '">删除</button></div></div>' +
-        '<div class="mm-meta"><span>重要性 ' + esc(m.importance) + '/5</span><span>提及 ×' + esc(m.mentions) + '</span><span>强度 ' + Number(m.strength || 1).toFixed(2) +
-        ' <span class="mm-strength-bar"><span class="mm-strength-fill" style="width:' + w + '%"></span></span></span></div></div>';
-    }).join('') + '</div>';
-    drawer = '<div class="mm-pending-drawer" id="pending-brain-drawer"><div class="mm-pending-drawer-head"><h3>待入脑记忆明细（共 ' + items.length + ' 条）</h3><button class="mm-btn mm-btn-sm" data-act="toggle-pending">收起</button></div>' + rows + '</div>';
+  const pendingCount = stats.pendingBrainCount || 0;
+
+  const kpiExperts = '<a class="mm-card mm-kpi clickable" href="#experts" style="text-decoration:none;color:inherit">' +
+    '<div class="mm-kpi-top"><span class="mm-kpi-label">已创建专家数</span><span class="mm-kpi-ico">' + ico('users', null) + '</span></div>' +
+    '<div class="mm-kpi-value">' + esc(stats.expertCount ?? 0) + '<span class="mm-kpi-unit">位</span></div>' +
+    '<div class="mm-kpi-sub">' + (ex ? '当前 ' + esc(ex.name) + ' · ' + esc(ex.version || 'v0') : '点击前往创建') + '</div></a>';
+
+  const kpiSleep = '<div class="mm-card mm-kpi">' +
+    '<div class="mm-kpi-top"><span class="mm-kpi-label">睡眠情况</span><span class="mm-kpi-ico">' + ico('moon', null) + '</span></div>' +
+    '<div class="mm-kpi-value">' + esc(ls ? dur(ls.durationMs) : '尚未睡眠') + '</div>' +
+    '<div class="mm-kpi-sub">' + (ls ? '最近 ' + esc(ftime(ls.startedAt || ls.finishedAt)) + (ls.version ? ' · ' + esc(ls.version) : '') : '等待首次巩固训练') + '</div>' +
+    '<div class="mm-kpi-sub"><span>平均 <b>' + esc(stats.avgSleepDurationMs != null ? dur(stats.avgSleepDurationMs) : '—') + '</b></span><span>累计 <b>' + esc(stats.sleepCount ?? 0) + '</b> 次</span></div></div>';
+
+  const kpiMemory = '<div class="mm-card mm-kpi clickable ' + (state.pendingExpanded ? 'expanded' : '') + '" data-act="toggle-pending" role="button" tabindex="0" aria-expanded="' + (state.pendingExpanded ? 'true' : 'false') + '">' +
+    '<div class="mm-kpi-top"><span class="mm-kpi-label">记忆收集情况</span><span class="mm-kpi-ico">' + ico(state.pendingExpanded ? 'chevUp' : 'chevDown', 'kpi-pending-chev') + '</span></div>' +
+    '<div class="mm-kpi-value">' + esc(stats.todayCollectedCount ?? 0) + '<span class="mm-kpi-unit">条今日记忆</span></div>' +
+    '<div class="mm-kpi-sub"><span>今日对话轮 <b>' + esc(stats.todayTurnsCount ?? 0) + '</b></span><span>待入脑 <b data-kpi="pending-brain">' + esc(pendingCount) + '</b>（点击展开）</span></div></div>';
+
+  let kpiSystem;
+  if (job.active) {
+    kpiSystem = '<div class="mm-card mm-kpi">' +
+      '<div class="mm-kpi-top"><span class="mm-kpi-label">训练与系统状态</span><span class="mm-kpi-ico">' + ico('activity', null) + '</span></div>' +
+      '<div class="mm-kpi-value">' + DIAMONDS + '<span>' + pct + '%</span></div>' +
+      '<div class="mm-kpi-sub"><span>' + esc(job.phase || '运行中') + ' · ' + esc(job.message || '') + '</span></div>' +
+      '<div class="mm-kpi-bar"><i style="width:' + pct + '%"></i></div>' +
+      '<div class="mm-row" style="margin-top:6px"><button class="mm-btn mm-btn-sm mm-btn-danger" data-act="cancel-job">取消任务</button></div></div>';
+  } else {
+    kpiSystem = '<div class="mm-card mm-kpi">' +
+      '<div class="mm-kpi-top"><span class="mm-kpi-label">训练与系统状态</span><span class="mm-kpi-ico">' + ico('activity', null) + '</span></div>' +
+      '<div class="mm-kpi-value">空闲</div>' +
+      '<div class="mm-kpi-sub"><span>Strata ' + (st.engine && st.engine.reachable ? '在线' : '离线') + '</span><span>单次 0ms 开关 <b>' + (st.perRequestToggle ? '已就绪' : '降级') + '</b></span></div>' +
+      '<div class="mm-kpi-sub">待整理对话 <b>' + esc(st.pendingTurns ?? 0) + '</b> · 引擎 ' + esc((st.engine && st.engine.version) || '—') + '</div></div>';
   }
-  const trainBody = job.active
-    ? '<div class="mm-kpi-value">' + DIAMONDS + ' ' + pct + '%</div><div class="mm-kpi-sub">' + esc(job.phase || '运行中') + ' · ' + esc(job.message || '') + '</div><div class="mm-progress-track"><div class="mm-progress-fill" style="width:' + pct + '%"></div></div>' +
-      '<button class="mm-btn mm-btn-sm mm-btn-danger" data-act="cancel-job">取消任务</button>'
-    : '<div class="mm-kpi-value">空闲</div><div class="mm-kpi-sub">Strata ' + (st.engine?.reachable ? '在线' : '离线') + ' · 单次 0ms 开关 ' + (st.perRequestToggle ? '已就绪' : '降级') + '</div>';
-  return statusBar() +
-    '<section class="mm-dashboard" aria-label="总览仪表盘">' +
-    '<a class="mm-kpi clickable" href="#experts" style="text-decoration:none;color:inherit"><div class="mm-kpi-label"><span>已创建专家数</span></div><div class="mm-kpi-value" data-kpi="experts">' + esc(stats.expertCount ?? 0) + ' 位</div><div class="mm-kpi-sub">' + (stats.activeExpert ? esc(stats.activeExpert.name) + ' · ' + esc(stats.activeExpert.version || 'v0') : '点击创建第一个专家') + '</div></a>' +
-    '<div class="mm-kpi"><div class="mm-kpi-label"><span>睡眠情况</span></div><div class="mm-kpi-value" data-kpi="last-sleep">' + esc(ls ? dur(ls.durationMs) : '尚未睡眠') + '</div><div class="mm-kpi-sub">' + (ls ? esc(ftime(ls.startedAt || ls.finishedAt)) : '等待首次巩固') + '</div><div class="mm-kpi-sub">平均 ' + esc(stats.avgSleepDurationMs != null ? dur(stats.avgSleepDurationMs) : '—') + ' · 累计 ' + esc(stats.sleepCount ?? 0) + ' 次</div></div>' +
-    '<div class="mm-kpi clickable ' + (state.pendingExpanded ? 'expanded' : '') + '" data-act="toggle-pending" role="button" tabindex="0"><div class="mm-kpi-label"><span>记忆收集情况</span><span>' + (state.pendingExpanded ? '▲' : '▼') + '</span></div><div class="mm-kpi-value" data-kpi="today">' + esc(stats.todayCollectedCount ?? 0) + '</div><div class="mm-kpi-sub">今日对话轮 ' + esc(stats.todayTurnsCount ?? 0) + ' · 待入脑 <b data-kpi="pending-brain">' + esc(stats.pendingBrainCount ?? 0) + '</b>（点击展开）</div></div>' +
-    '<div class="mm-kpi"><div class="mm-kpi-label"><span>训练与系统状态</span></div>' + trainBody + '</div>' +
-    '</section>' + drawer;
+
+  const events = state.events || [];
+  const feed = '<div class="mm-card"><div class="mm-card-head"><h2 class="mm-card-title">' + ico('activity', null) + '最近活动</h2><button class="mm-btn mm-btn-ghost mm-btn-sm" data-act="refresh">刷新</button></div>' + feedHtml(events) + '</div>';
+  const sysRows = [
+    ['Strata 引擎', st.engine ? (st.engine.reachable ? '在线' : '离线') : '—'],
+    ['引擎版本', (st.engine && st.engine.version) || '—'],
+    ['记忆层', (st.engine && st.engine.layers) || '—'],
+    ['权重版本', (st.version || (ls && ls.version) || 'v0')],
+    ['权重大小', bytes(st.sizeBytes)],
+    ['待整理对话', String(st.pendingTurns ?? 0)],
+    ['单次 0ms 开关', st.perRequestToggle ? '已就绪' : '降级模式'],
+    ['写入 / 召回', (st.writeMode || '—') + ' / ' + (st.recallMode || '—')],
+    ['睡眠期策略', st.sleepPolicy || '—'],
+  ];
+  const sys = '<div class="mm-card"><div class="mm-card-head"><h2 class="mm-card-title">' + ico('sliders', null) + '系统信息</h2></div><dl class="mm-kv">' +
+    sysRows.map((r) => '<dt>' + esc(r[0]) + '</dt><dd>' + esc(r[1]) + '</dd>').join('') + '</dl></div>';
+
+  return '<div class="mm-page">' +
+    '<div class="mm-page-head"><div><div class="mm-eyebrow">Overview</div><h1>仪表盘</h1><p class="mm-page-sub">记忆收集、睡眠巩固与运行状态总览</p></div></div>' +
+    statusStrip() +
+    '<div class="mm-kpi-grid">' + kpiExperts + kpiSleep + kpiMemory + kpiSystem + '</div>' +
+    (state.pendingExpanded ? pendingDrawerHtml() : '') +
+    '<div class="mm-dash-grid">' + feed + sys + '</div>' +
+    '</div>';
 }
-function createFormHtml(onboarding) {
+
+/* ---------------- page: experts ---------------- */
+function expertFormFields() {
   const f = state.createForm;
-  return '<div class="mm-section" id="create-form"><div class="mm-section-head"><h2 class="mm-section-title">' + (onboarding ? '创建你的第一个记忆专家' : '创建记忆专家') + '</h2>' +
-    (onboarding ? '' : '<button class="mm-btn mm-btn-sm" data-act="close-create">' + ico('close', 'create-btn', 'mm-ico-sm') + ' 取消</button>') + '</div>' +
-    '<div class="mm-grid-2"><label class="mm-field">专家名字（必填，如「小柚」「小白」）<input class="mm-input" id="cf-name" value="' + esc(f.name) + '" maxlength="40"></label>' +
-    '<label class="mm-field">Rank（体积随 rank 线性增长）<select class="mm-select" id="cf-rank">' + [64, 128, 256, 512, 1024].map((r) => '<option value="' + r + '" ' + (Number(f.rank) === r ? 'selected' : '') + '>' + r + ' · 约 ' + approxMB(r) + ' MB</option>').join('') + '</select></label></div>' +
-    '<div class="mm-toggle-row"><span>初始化白模 v0（内置不乱答 / 自然记忆归属 / 防跑偏本能；关闭则为全 0 空白权重）</span><input class="mm-switch" type="checkbox" id="cf-bootstrap" ' + (f.bootstrap ? 'checked' : '') + '></div>' +
-    '<div class="mm-row"><button class="mm-btn mm-btn-primary" data-act="submit-create" ' + (state.busy === 'create' ? 'disabled' : '') + '>创建并切换生效</button></div></div>';
+  const ranks = [64, 128, 256, 512, 1024];
+  return '<label class="mm-field">专家名字<input class="mm-input" id="cf-name" value="' + esc(f.name) + '" maxlength="40" placeholder="例如：小柚、小白"></label>' +
+    '<div class="mm-field">Rank<span class="mm-muted" style="font-weight:400">（权重体积随 rank 线性增长）</span>' +
+    '<div class="mm-rank-grid">' + ranks.map((r) => '<label class="mm-rank-opt"><input type="radio" name="cf-rank" id="cf-rank-' + r + '" value="' + r + '" ' + (Number(f.rank) === r ? 'checked' : '') + '><span>' + r + '<small>约 ' + approxMB(r) + ' MB</small></span></label>').join('') + '</div></div>' +
+    '<div class="mm-toggle-list"><div class="mm-toggle-row"><div class="mm-toggle-text"><span class="mm-toggle-title">初始化白模 v0</span><span class="mm-toggle-desc">开启 = 内置「不乱答 / 自然记忆归属 / 防跑偏」本能（优先加载匹配的预置白模）；关闭 = 全 0 空白权重</span></div>' +
+    '<input class="mm-switch" type="checkbox" id="cf-bootstrap" ' + (f.bootstrap ? 'checked' : '') + '></div></div>';
 }
 function expertCard(ex) {
   const open = state.expanded === ex.id;
+  const initLabel = ex.initMode === 'bootstrap' ? '白模 v0' : ex.initMode === 'legacy' ? '既有数据' : '全 0 权重';
+  const badges = (ex.active ? '<span class="mm-pill accent">当前使用中</span>' : '') +
+    (ex.bootstrapPending ? '<span class="mm-pill warn">白模待训练</span>' : '') +
+    (ex.isLegacyDefault ? '<span class="mm-pill">既有数据 · 无损接管</span>' : '');
+  const switchBtn = ex.active ? '' : '<button class="mm-btn mm-btn-primary mm-btn-sm" data-act="expert-activate" data-id="' + esc(ex.id) + '" ' + (state.busy ? 'disabled' : '') + '>切换至此</button>';
+  return '<div class="mm-card mm-expert ' + (ex.active ? 'active' : '') + '">' +
+    '<div class="mm-expert-head">' + avatar(ex.name, true) +
+    '<div style="min-width:0"><div class="mm-expert-name">' + esc(ex.name) + badges + '</div><div class="mm-expert-sub">' + esc(ex.id) + ' · ' + esc(initLabel) + '</div></div>' +
+    '<div class="mm-expert-head-right">' + switchBtn + '</div></div>' +
+    '<div class="mm-expert-meta">' +
+    '<div><span>Rank</span><strong>' + esc(ex.rank) + '</strong></div>' +
+    '<div><span>初始化</span><strong>' + esc(initLabel) + '</strong></div>' +
+    '<div><span>睡眠次数</span><strong>' + esc(ex.sleepCount) + ' 次</strong></div>' +
+    '<div><span>创建时间</span><strong>' + esc(ftime(ex.createdAt)) + '</strong></div>' +
+    '<div><span>当前版本</span><strong>' + esc(ex.currentVersion || 'v0') + ' · ' + bytes(ex.sizeBytes) + '</strong></div>' +
+    '<div><span>记忆 / 待入脑</span><strong>' + esc(ex.memoryCount) + ' / ' + esc(ex.pendingBrainCount) + '</strong></div>' +
+    '</div>' +
+    '<div class="mm-expert-foot"><button class="mm-btn mm-btn-ghost mm-btn-sm" data-act="expert-toggle" data-id="' + esc(ex.id) + '" aria-expanded="' + open + '">' + ico(open ? 'chevUp' : 'chevDown', 'chev-' + ex.id) + (open ? '收起详情' : '展开详情') + '</button></div>' +
+    '</div>';
+}
+function expertDrawer(ex) {
+  if (!ex) return '';
   const snaps = state.expertSnaps[ex.id] || ex.snapshots || [];
   const id = esc(ex.id);
-  const drawer = open ? '<div class="mm-drawer"><div class="mm-kv">' +
-    '<span>创建时间 <b>' + esc(ftime(ex.createdAt)) + '</b></span><span>专家目录 <b>' + esc(ex.dir) + '</b></span><span>累计睡眠 <b>' + esc(ex.sleepCount) + ' 次</b></span><span>最近睡眠 <b>' + esc(ftime(ex.lastSleepAt)) + '</b></span><span>记忆条数 <b>' + esc(ex.memoryCount) + '</b></span><span>待入脑 <b>' + esc(ex.pendingBrainCount) + '</b></span></div>' +
-    '<strong>历史睡眠权重备份（' + snaps.length + '）</strong>' +
-    (snaps.length === 0 ? '<div class="mm-empty">暂无权重备份</div>' : '<div class="mm-list">' + snaps.map((s) => '<div class="mm-item"><div class="mm-item-top"><div><strong>' + esc(s.version) + '</strong> <span class="mm-muted">· ' + esc(s.reason || 'train') + ' · ' + bytes(s.bytes) + ' · ' + esc(ftime(s.createdAt)) + '</span></div><div class="mm-row">' +
-      '<button class="mm-btn mm-btn-sm" data-act="expert-rollback" data-id="' + id + '" data-version="' + esc(s.version) + '">回滚此版本</button>' +
-      '<button class="mm-btn mm-btn-sm" data-act="expert-export" data-id="' + id + '" data-version="' + esc(s.version) + '">按命名规则导出</button></div></div></div>').join('') + '</div>') +
-    '<div class="mm-row"><input class="mm-input" style="flex:1 1 240px" data-import="' + id + '" placeholder="导入 .safetensors 绝对路径到该专家…" value="' + esc(state.importPaths[ex.id] || '') + '">' +
-    '<button class="mm-btn" data-act="expert-import" data-id="' + id + '">导入</button></div>' +
-    '<div class="mm-row"><button class="mm-btn" data-act="expert-bootstrap" data-id="' + id + '">生成 / 加载白模 v0</button>' +
+  const snapRows = snaps.length === 0
+    ? '<div class="mm-empty">暂无权重快照</div>'
+    : snaps.map((s) => '<div class="mm-snap-row"><div class="mm-row"><span class="mm-snap-ver">' + esc(s.version) + '</span>' +
+      '<span class="mm-pill">' + esc(s.reason || 'train') + '</span><span class="mm-muted">' + bytes(s.bytes) + ' · ' + esc(ftime(s.createdAt)) + '</span></div>' +
+      '<div class="mm-row"><button class="mm-btn mm-btn-sm" data-act="expert-rollback" data-id="' + id + '" data-version="' + esc(s.version) + '">' + ico('rotate', null) + '回滚此版本</button>' +
+      '<button class="mm-btn mm-btn-sm" data-act="expert-export" data-id="' + id + '" data-version="' + esc(s.version) + '">' + ico('download', null) + '按命名规则导出</button></div></div>').join('');
+  return '<div class="mm-card mm-drawer"><div class="mm-drawer-head"><div class="mm-drawer-title">' + avatar(ex.name) + esc(ex.name) + ' · 详情' + (ex.active ? '<span class="mm-pill accent">当前使用中</span>' : '') + '</div>' +
+    '<button class="mm-btn mm-btn-ghost mm-btn-sm" data-act="expert-toggle" data-id="' + id + '">' + ico('close', null) + '收起</button></div>' +
+    '<dl class="mm-kv">' +
+    '<dt>专家目录</dt><dd style="word-break:break-all;text-align:left">' + esc(ex.dir) + '</dd>' +
+    '<dt>初始化方式</dt><dd>' + esc(ex.initMode === 'bootstrap' ? '白模 v0' : ex.initMode === 'legacy' ? '既有数据（无损接管）' : '全 0 权重') + '</dd>' +
+    '<dt>创建时间</dt><dd>' + esc(ftime(ex.createdAt)) + '</dd>' +
+    '<dt>累计睡眠</dt><dd>' + esc(ex.sleepCount) + ' 次 · 最近 ' + esc(ftime(ex.lastSleepAt)) + '</dd>' +
+    '<dt>记忆条数</dt><dd>' + esc(ex.memoryCount) + ' 条（待入脑 ' + esc(ex.pendingBrainCount) + '）</dd>' +
+    '<dt>当前权重</dt><dd>' + esc(ex.currentVersion || 'v0') + ' · ' + bytes(ex.sizeBytes) + '</dd>' +
+    '</dl>' +
+    '<div class="mm-drawer-block"><h4>历史睡眠权重备份（' + snaps.length + '）</h4>' + snapRows + '</div>' +
+    '<div class="mm-drawer-block"><h4>导入与维护</h4>' +
+    '<div class="mm-row"><input class="mm-input" style="flex:1 1 260px" data-import="' + id + '" placeholder="输入 .safetensors 绝对路径导入到该专家…" value="' + esc(state.importPaths[ex.id] || '') + '">' +
+    '<button class="mm-btn" data-act="expert-import" data-id="' + id + '">' + ico('upload', null) + '导入快照</button></div>' +
+    '<div class="mm-row" style="margin-top:10px">' +
+    '<button class="mm-btn" data-act="expert-bootstrap" data-id="' + id + '">生成 / 加载白模 v0</button>' +
     '<button class="mm-btn mm-btn-danger" data-act="expert-reset" data-id="' + id + '">重置到白模 v0</button>' +
-    '<button class="mm-btn mm-btn-danger" data-act="expert-delete" data-id="' + id + '">删除专家</button></div></div>' : '';
-  return '<div class="mm-expert ' + (ex.active ? 'active' : '') + '"><div class="mm-expert-top"><div><div class="mm-expert-name">' + esc(ex.name) +
-    (ex.active ? '<span class="mm-pill ok">当前使用中</span>' : '') + (ex.bootstrapPending ? '<span class="mm-pill warn">白模待训练</span>' : '') + '</div>' +
-    '<div class="mm-meta"><span>Rank ' + esc(ex.rank) + '</span><span>' + (ex.initMode === 'bootstrap' ? '白模 v0' : ex.initMode === 'legacy' ? '既有数据（无损接管）' : '全 0 权重') + '</span><span>睡眠 ' + esc(ex.sleepCount) + ' 次</span><span>创建于 ' + esc(ftime(ex.createdAt)) + '</span><span>' + esc(ex.currentVersion || 'v0') + ' · ' + bytes(ex.sizeBytes) + '</span></div></div>' +
-    '<div class="mm-row">' + (ex.active ? '' : '<button class="mm-btn mm-btn-primary" data-act="expert-activate" data-id="' + id + '" ' + (state.busy ? 'disabled' : '') + '>一键切换</button>') +
-    '<button class="mm-btn" data-act="expert-toggle" data-id="' + id + '" aria-expanded="' + open + '">' + ico(open ? 'chevUp' : 'chevDown', 'chev-' + ex.id, 'mm-ico-sm') + ' ' + (open ? '收起详情' : '展开详情') + '</button></div></div>' + drawer + '</div>';
+    '<button class="mm-btn mm-btn-danger" data-act="expert-delete" data-id="' + id + '">删除专家</button></div></div></div>';
 }
 function pageExperts() {
   const data = state.experts || { experts: [], needsOnboarding: false };
-  const showForm = data.needsOnboarding || state.createOpen;
-  return '<div class="mm-page-head"><h1>记忆专家</h1><button class="mm-btn mm-btn-primary" data-act="' + (state.createOpen ? 'close-create' : 'open-create') + '">' + ico(state.createOpen ? 'close' : 'plus', 'create-btn', 'mm-ico-sm') + ' ' + (state.createOpen ? '取消' : '创建专家') + '</button></div>' +
-    (data.needsOnboarding ? '<div class="mm-banner warn">还没有任何记忆专家。创建一个开始使用吧。</div>' : '') +
-    (showForm ? createFormHtml(data.needsOnboarding) : '') +
-    (data.experts.length === 0 ? (showForm ? '' : '<div class="mm-empty">暂无专家</div>') : data.experts.map(expertCard).join(''));
+  const onboarding = Boolean(data.needsOnboarding);
+  const head = '<div class="mm-page-head"><div><div class="mm-eyebrow">Experts</div><h1>记忆专家</h1><p class="mm-page-sub">每个专家拥有独立的台账、权重与备份目录</p></div>' +
+    (onboarding ? '' : '<button class="mm-btn mm-btn-primary" data-act="open-create">' + ico(state.createOpen ? 'close' : 'plus', 'create-btn') + (state.createOpen ? '取消创建' : '创建专家') + '</button>') + '</div>';
+  let form = '';
+  if (onboarding) {
+    form = '<div class="mm-card mm-onboard"><div class="mm-onboard-head"><div class="mm-onboard-badge">' + ico('users', null) + '</div>' +
+      '<h2>创建你的第一个记忆专家</h2><p>为它取个名字，选择记忆容量（Rank）与初始化方式；之后可随时新增更多互相隔离的专家。</p></div>' +
+      expertFormFields() +
+      '<div class="mm-row" style="margin-top:16px"><button class="mm-btn mm-btn-primary" data-act="submit-create" ' + (state.busy === 'create' ? 'disabled' : '') + '>创建并开始使用</button></div></div>';
+  }
+  const grid = data.experts.length === 0 ? '' : '<div class="mm-expert-grid">' + data.experts.map(expertCard).join('') + '</div>';
+  const expandedEx = data.experts.find((x) => x.id === state.expanded);
+  const drawer = expandedEx ? expertDrawer(expandedEx) : '';
+  return '<div class="mm-page">' + head + form + grid + (drawer ? '<div style="margin-top:14px">' + drawer + '</div>' : '') + '</div>';
 }
+function createExpertModal() {
+  if (!state.createOpen || (state.experts && state.experts.needsOnboarding)) return '';
+  return '<div class="mm-modal-backdrop" data-act="modal-backdrop"><div class="mm-modal" role="dialog" aria-modal="true" aria-label="创建记忆专家">' +
+    '<div class="mm-modal-head"><h3>创建记忆专家</h3><button class="mm-btn mm-btn-ghost mm-btn-sm" data-act="close-create" aria-label="关闭">' + ico('close', 'modal-close') + '</button></div>' +
+    expertFormFields() +
+    '<div class="mm-row" style="justify-content:flex-end"><button class="mm-btn" data-act="close-create">取消</button>' +
+    '<button class="mm-btn mm-btn-primary" data-act="submit-create" ' + (state.busy === 'create' ? 'disabled' : '') + '>创建并切换生效</button></div></div></div>';
+}
+
+/* ---------------- page: ledger ---------------- */
 function pageLedger() {
-  const ex = state.status?.activeExpert;
+  const ex = state.status && state.status.activeExpert;
   const q = state.search.trim().toLowerCase();
+  const counts = {};
+  state.memories.forEach((m) => { counts[m.category] = (counts[m.category] || 0) + 1; });
   const list = state.memories.filter((m) => (state.activeTab === 'all' || m.category === state.activeTab) && (!q || String(m.summary || '').toLowerCase().includes(q) || String(m.detail || '').toLowerCase().includes(q)));
-  const body = list.length === 0 ? '<div class="mm-empty">' + (state.memories.length === 0 ? '暂无记忆条目' : '没有匹配的记忆') + '</div>' : '<div class="mm-list">' + list.map((m) => {
-    const w = Math.min(100, Math.max(8, Math.round((Number(m.strength || 1) / 3) * 100)));
-    const id = esc(m.id);
-    return '<div class="mm-item"><div class="mm-item-top"><div class="mm-item-title">' + esc(m.summary) + '</div><div class="mm-row">' +
-      '<span class="mm-pill ' + (m.consolidated ? 'ok' : 'warn') + '">' + (m.consolidated ? '已入脑' : '海马体暂存') + '</span><span class="mm-pill">' + esc(m.category) + '</span>' +
-      (m.status === 'pending' ? '<button class="mm-btn mm-btn-sm mm-btn-primary" data-act="confirm" data-id="' + id + '">确认内化</button><button class="mm-btn mm-btn-sm mm-btn-danger" data-act="reject" data-id="' + id + '">拒绝</button>' : '') +
-      '<button class="mm-btn mm-btn-sm ' + (m.pinned ? 'mm-btn-active' : '') + '" data-act="pin" data-id="' + id + '" data-pinned="' + (m.pinned ? 1 : 0) + '">' + (m.pinned ? '取消固定' : '固定') + '</button>' +
-      '<button class="mm-btn mm-btn-sm" data-act="open-edit" data-id="' + id + '">编辑</button><button class="mm-btn mm-btn-sm mm-btn-danger" data-act="forget" data-id="' + id + '">忘记</button></div></div>' +
-      (m.detail ? '<div class="mm-item-detail">' + esc(m.detail) + '</div>' : '') +
-      '<div class="mm-meta"><span>重要性 ' + esc(m.importance) + '/5</span><span>提及 ×' + esc(m.mentions) + '</span><span>强度 ' + Number(m.strength || 1).toFixed(2) + ' <span class="mm-strength-bar"><span class="mm-strength-fill" style="width:' + w + '%"></span></span></span><span>更新于 ' + esc(ftime(m.updatedAt)) + '</span></div></div>';
+  const search = '<div class="mm-input-icon">' + ico('search', null) + '<input class="mm-input" id="ledger-search" style="width:230px" placeholder="搜索摘要或详情…" value="' + esc(state.search) + '"></div>';
+  const head = '<div class="mm-page-head"><div><div class="mm-eyebrow">Ledger</div><h1>' + esc(ex ? ex.name + '的记忆台账' : '记忆台账') + '</h1>' +
+    '<p class="mm-page-sub">共 ' + state.memories.length + ' 条记忆' + (ex ? ' · 当前专家 ' + esc(ex.name) + ' · Rank ' + esc(ex.rank) : '') + '</p></div>' +
+    '<div class="mm-row">' + search + '<button class="mm-btn mm-btn-primary" data-act="open-add" ' + (ex ? '' : 'disabled') + '>' + ico('plus', null) + '新增记忆</button></div></div>';
+  const tabs = '<div class="mm-tabs">' + ['all'].concat(CATEGORIES).map((t) => {
+    const n = t === 'all' ? state.memories.length : (counts[t] || 0);
+    return '<button class="mm-tab ' + (state.activeTab === t ? 'active' : '') + '" data-tab="' + esc(t) + '">' + (t === 'all' ? '全部' : esc(t)) + '<span class="mm-tab-count">' + n + '</span></button>';
   }).join('') + '</div>';
-  return '<div class="mm-page-head"><h1>' + esc(ex ? ex.name + '的记忆台账' : '记忆台账') + '</h1><div class="mm-row"><input class="mm-input" style="width:220px" id="ledger-search" placeholder="搜索摘要或详情…" value="' + esc(state.search) + '"><button class="mm-btn mm-btn-primary mm-btn-sm" data-act="open-add" ' + (ex ? '' : 'disabled') + '>+ 新增记忆</button></div></div>' +
-    '<div class="mm-tabs">' + ['all', ...CATEGORIES].map((t) => '<button class="mm-tab ' + (state.activeTab === t ? 'active' : '') + '" data-tab="' + esc(t) + '">' + (t === 'all' ? '全部' : esc(t)) + '</button>').join('') + '</div>' +
-    '<section class="mm-section">' + body + '</section>';
+  const body = list.length === 0
+    ? '<div class="mm-empty">' + (state.memories.length === 0 ? '暂无记忆条目，开始对话或点击右上角「新增记忆」' : '当前筛选条件下没有匹配的记忆') + '</div>'
+    : '<div class="mm-list">' + list.map((m) => {
+      const w = Math.min(100, Math.max(8, Math.round((Number(m.strength || 1) / 3) * 100)));
+      const id = esc(m.id);
+      const imp = Number(m.importance || 3);
+      const impDots = '●'.repeat(Math.max(0, Math.min(5, imp))) + '○'.repeat(Math.max(0, 5 - Math.min(5, imp)));
+      return '<div class="mm-item"><div class="mm-item-top"><div class="mm-item-title">' + esc(m.summary) + '</div>' +
+        '<div class="mm-item-actions">' +
+        (m.status === 'pending' ? '<button class="mm-btn mm-btn-primary mm-btn-sm" data-act="confirm" data-id="' + id + '">确认内化</button><button class="mm-btn mm-btn-sm" data-act="reject" data-id="' + id + '">拒绝</button>' : '') +
+        '<button class="mm-icon-btn ' + (m.pinned ? 'is-active' : '') + '" data-act="pin" data-id="' + id + '" data-pinned="' + (m.pinned ? 1 : 0) + '" title="' + (m.pinned ? '取消固定' : '固定') + '">' + ico('star', null) + (m.pinned ? '已固定' : '固定') + '</button>' +
+        '<button class="mm-icon-btn" data-act="open-edit" data-id="' + id + '">' + ico('edit', null) + '编辑</button>' +
+        '<button class="mm-icon-btn danger" data-act="forget" data-id="' + id + '">' + ico('trash', null) + '忘记</button>' +
+        '</div></div>' +
+        '<div class="mm-row"><span class="mm-pill ' + (m.consolidated ? 'ok' : 'warn') + '">' + (m.consolidated ? '已入脑' : '海马体暂存') + '</span><span class="mm-pill">' + esc(m.category) + '</span>' + (m.version ? '<span class="mm-pill mm-mono">' + esc(m.version) + '</span>' : '') + '</div>' +
+        (m.detail ? '<div class="mm-item-detail">' + esc(m.detail) + '</div>' : '') +
+        '<div class="mm-meta"><span>重要性 <span class="mm-imp" aria-label="' + imp + ' / 5">' + impDots + '</span> ' + imp + '/5</span><span>提及 <strong>×' + esc(m.mentions) + '</strong></span>' +
+        '<span class="mm-strength"><span class="mm-strength-bar"><span class="mm-strength-fill" style="width:' + w + '%"></span></span> 强度 ' + Number(m.strength || 1).toFixed(2) + '</span><span>更新于 ' + esc(ftime(m.updatedAt)) + '</span></div></div>';
+    }).join('') + '</div>';
+  return '<div class="mm-page">' + head + tabs + '<div class="mm-card">' + body + '</div></div>';
 }
-function sw(attr, checked, label) {
-  return '<div class="mm-toggle-row"><span>' + label + '</span><input class="mm-switch" type="checkbox" ' + attr + ' ' + (checked ? 'checked' : '') + '></div>';
-}
+
+/* ---------------- page: settings ---------------- */
 function sel(attr, value, options) {
-  return '<select class="mm-select" ' + attr + '>' + options.map(([v, l]) => '<option value="' + v + '" ' + (value === v ? 'selected' : '') + '>' + l + '</option>').join('') + '</select>';
+  return '<select class="mm-select" ' + attr + '>' + options.map((o) => '<option value="' + o[0] + '" ' + (value === o[0] ? 'selected' : '') + '>' + o[1] + '</option>').join('') + '</select>';
 }
 function pageSettings() {
-  const d = state.draft || {}; const b = state.backupDraft || { dir: '', keep: 10, daily: true, namePattern: '' };
-  const vars = ['{expert}', '{expertId}', '{version}', '{rank}', '{date}', '{time}', '{timestamp}'];
+  const d = state.draft || {};
+  const b = state.backupDraft || { dir: '', keep: 10, daily: true, namePattern: '' };
+  const items = ['{expert}', '{expertId}', '{version}', '{rank}', '{date}', '{time}', '{timestamp}'];
   const st = state.status || {};
-  return '<div class="mm-page-head"><h1>设置</h1></div>' +
-    '<section class="mm-section"><div class="mm-section-head"><h2 class="mm-section-title">网关与策略设置</h2><button class="mm-btn mm-btn-primary mm-btn-sm" data-act="save-config">保存设置</button></div>' +
-    '<div class="mm-grid-3">' +
-    '<label class="mm-field">写入模式' + sel('data-cfg="writeMode"', d.writeMode, [['auto', '自动写入'], ['mixed', '混合确认'], ['confirm', '全部待确认']]) + '</label>' +
+  return '<div class="mm-page">' +
+    '<div class="mm-page-head"><div><div class="mm-eyebrow">Settings</div><h1>设置</h1><p class="mm-page-sub">网关策略、采集规则与备份命名</p></div></div>' +
+
+    '<div class="mm-card mm-section"><div class="mm-card-head"><h2 class="mm-card-title">' + ico('sliders', null) + '网关与策略</h2><button class="mm-btn mm-btn-primary mm-btn-sm" data-act="save-config">保存设置</button></div>' +
+    '<div class="mm-form-grid">' +
+    '<label class="mm-field">写入模式' + sel('data-cfg="writeMode"', d.writeMode, [['auto', '自动写入'], ['mixed', '混合确认（敏感/重大变更待确认）'], ['confirm', '全部待确认']]) + '</label>' +
     '<label class="mm-field">全局召回模式' + sel('data-cfg="recallMode"', d.recallMode, [['weight_only', '仅权重'], ['hybrid', '双轨混合'], ['context_fallback', '上下文回退']]) + '</label>' +
-    '<label class="mm-field">睡眠期策略 sleepPolicy' + sel('data-cfg="sleepPolicy"', d.sleepPolicy, [['reject', '报错拒绝 (HTTP 503)'], ['wake', '中断唤醒'], ['queue', '排队等待']]) + '</label>' +
-    '<label class="mm-field">采集策略 capturePolicy' + sel('data-cfg="capturePolicy"', d.capturePolicy, [['all', '全部采集'], ['chat_only', '仅常规聊天'], ['opt_in', '显式开启']]) + '</label>' +
+    '<label class="mm-field">睡眠期策略' + sel('data-cfg="sleepPolicy"', d.sleepPolicy, [['reject', '报错拒绝（HTTP 503）'], ['wake', '中断唤醒'], ['queue', '排队等待']]) + '</label>' +
+    '<label class="mm-field">采集策略' + sel('data-cfg="capturePolicy"', d.capturePolicy, [['all', '全部采集'], ['chat_only', '仅常规聊天'], ['opt_in', '显式开启（opt_in）']]) + '</label>' +
     '<label class="mm-field">空闲触发（分钟）<input class="mm-input" type="number" min="1" max="1440" data-cfg="idleMinutes" value="' + esc(d.idleMinutes ?? 15) + '"></label>' +
-    '<label class="mm-field">定时触发' + sel('data-cfg="scheduled"', d.scheduled, [['off', '关闭'], ['1h', '每 1 小时'], ['6h', '每 6 小时'], ['12h', '每 12 小时'], ['daily', '每天']]) + '</label></div>' +
-    '<div class="mm-grid-2" style="margin-top:12px"><label class="mm-field">睡眠拒绝提示文案（503 error.message）<input class="mm-input" data-cfg="sleepRejectMessage" value="' + esc(d.sleepRejectMessage || '') + '"></label>' +
-    '<div class="mm-grid-2"><label class="mm-field">排队超时 ms<input class="mm-input" type="number" min="1000" max="600000" data-cfg="sleepQueueTimeoutMs" value="' + esc(d.sleepQueueTimeoutMs ?? 120000) + '"></label>' +
-    '<label class="mm-field">每日定时<input class="mm-input" type="time" data-cfg="scheduledTime" value="' + esc(d.scheduledTime || '03:00') + '"></label></div></div>' +
-    sw('data-cfg="refineAgentTurns"', d.refineAgentTurns, '精炼超长代码/工具调用的 Agent 轮次内容（refineAgentTurns）') +
-    sw('data-live="incognito"', st.incognito, '无痕模式（全局不采集）') + sw('data-live="paused"', st.paused, '暂停自动学习') + '</section>' +
-    '<section class="mm-section"><div class="mm-section-head"><h2 class="mm-section-title">备份与命名规则</h2><div class="mm-row"><button class="mm-btn mm-btn-sm" data-act="save-backup">保存备份配置</button><button class="mm-btn mm-btn-sm mm-btn-primary" data-act="run-backup">立即备份</button></div></div>' +
-    '<label class="mm-field">备份权重命名规则 backup.namePattern<input class="mm-input" id="name-pattern" value="' + esc(b.namePattern) + '"></label>' +
-    '<div class="mm-row" style="margin:8px 0">' + vars.map((v) => '<button class="mm-chip" data-act="insert-var" data-var="' + v + '">' + v + '</button>').join('') + '</div>' +
-    '<div class="mm-muted">实时预览：<code id="pattern-preview">' + esc(state.preview) + '</code></div>' +
-    '<div class="mm-grid-3" style="margin-top:12px"><label class="mm-field">备份目录（空=专家 backups/）<input class="mm-input" data-bk="dir" value="' + esc(b.dir) + '"></label>' +
+    '<label class="mm-field">定时触发' + sel('data-cfg="scheduled"', d.scheduled, [['off', '关闭'], ['1h', '每 1 小时'], ['6h', '每 6 小时'], ['12h', '每 12 小时'], ['daily', '每天']]) + '</label>' +
+    '<label class="mm-field">排队超时 ms<input class="mm-input" type="number" min="1000" max="600000" data-cfg="sleepQueueTimeoutMs" value="' + esc(d.sleepQueueTimeoutMs ?? 120000) + '"></label>' +
+    '<label class="mm-field">每日定时时间<input class="mm-input" type="time" data-cfg="scheduledTime" value="' + esc(d.scheduledTime || '03:00') + '"></label>' +
+    '<label class="mm-field mm-span-all">睡眠拒绝提示文案（HTTP 503 error.message）<input class="mm-input" data-cfg="sleepRejectMessage" value="' + esc(d.sleepRejectMessage || '关于记忆系统的整理休息中，等会儿再聊吧。') + '"></label>' +
+    '</div>' +
+    '<div class="mm-toggle-list">' +
+    '<div class="mm-toggle-row"><div class="mm-toggle-text"><span class="mm-toggle-title">精炼超长代码 / 工具调用的 Agent 轮次内容</span><span class="mm-toggle-desc">采集前剥离超长代码块与工具 JSON，仅保留用户意图与关键结论（refineAgentTurns）</span></div><input class="mm-switch" type="checkbox" data-cfg="refineAgentTurns" ' + (d.refineAgentTurns ? 'checked' : '') + '></div>' +
+    '<div class="mm-toggle-row"><div class="mm-toggle-text"><span class="mm-toggle-title">无痕模式</span><span class="mm-toggle-desc">全局暂停采集，请求内容与回复不写入台账与日志</span></div><input class="mm-switch" type="checkbox" data-live="incognito" ' + (st.incognito ? 'checked' : '') + '></div>' +
+    '<div class="mm-toggle-row"><div class="mm-toggle-text"><span class="mm-toggle-title">暂停自动学习</span><span class="mm-toggle-desc">暂不自动触发睡眠整理与训练</span></div><input class="mm-switch" type="checkbox" data-live="paused" ' + (st.paused ? 'checked' : '') + '></div>' +
+    '</div></div>' +
+
+    '<div class="mm-card mm-section"><div class="mm-card-head"><h2 class="mm-card-title">' + ico('download', null) + '备份与命名规则</h2>' +
+    '<div class="mm-row"><button class="mm-btn mm-btn-sm" data-act="save-backup">保存备份配置</button><button class="mm-btn mm-btn-primary mm-btn-sm" data-act="run-backup">立即备份</button></div></div>' +
+    '<div class="mm-field">备份权重命名规则 <span class="mm-muted" style="font-weight:400">backup.namePattern</span>' +
+    '<input class="mm-input mm-mono" id="name-pattern" value="' + esc(b.namePattern) + '"></div>' +
+    '<div class="mm-chips" style="margin-top:8px">' + items.map((v) => '<button class="mm-chip" data-act="insert-var" data-var="' + v + '">' + v + '</button>').join('') + '</div>' +
+    '<div class="mm-preview-box"><span>实时预览</span><code id="pattern-preview">' + esc(state.preview) + '</code></div>' +
+    '<div class="mm-form-grid" style="margin-top:14px">' +
+    '<label class="mm-field">备份目录（留空 = 专家 backups/）<input class="mm-input mm-mono" data-bk="dir" value="' + esc(b.dir) + '"></label>' +
     '<label class="mm-field">保留份数<input class="mm-input" type="number" min="1" max="100" data-bk="keep" value="' + esc(b.keep) + '"></label>' +
-    '<div class="mm-field">每日自动备份' + sw('data-bk="daily"', b.daily, '启用') + '</div></div>' +
-    '<div class="mm-muted">上次备份：' + esc(state.backup?.lastBackupAt || '尚未备份') + '</div></section>' +
-    '<section class="mm-section"><details><summary style="cursor:pointer;font-weight:600">高级诊断</summary>' +
-    '<div class="mm-row" style="margin:10px 0"><input class="mm-input" style="max-width:340px" type="password" id="gw-token" placeholder="可选 MOEMEM_GATEWAY_TOKEN" value="' + esc(state.token) + '"><button class="mm-btn mm-btn-sm" data-act="save-token">应用令牌</button></div>' +
-    '<div class="mm-muted">最近事件</div><pre class="mm-pre">' + esc(state.events.slice(0, 20).map((e) => ftime(e.at) + ' · ' + e.type + ' · ' + (e.detail ? JSON.stringify(e.detail) : '')).join('\n') || '暂无事件') + '</pre>' +
-    '<div class="mm-muted">原始状态</div><pre class="mm-pre">' + esc(JSON.stringify(state.status || {}, null, 2)) + '</pre></details></section>';
+    '<div class="mm-field" style="justify-content:flex-end"><div class="mm-toggle-list" style="margin-top:0"><div class="mm-toggle-row" style="padding:8px 12px"><div class="mm-toggle-text"><span class="mm-toggle-title">每日自动备份</span></div><input class="mm-switch" type="checkbox" data-bk="daily" ' + (b.daily ? 'checked' : '') + '></div></div></div>' +
+    '</div>' +
+    '<div class="mm-muted" style="margin-top:10px">上次备份：' + esc((state.backup && state.backup.lastBackupAt) || '尚未备份') + '</div></div>' +
+
+    '<div class="mm-card mm-section"><details class="mm-details"><summary>高级诊断</summary>' +
+    '<div class="mm-row" style="margin:12px 0 4px"><input class="mm-input" style="max-width:340px" type="password" id="gw-token" placeholder="可选 MOEMEM_GATEWAY_TOKEN" value="' + esc(state.token) + '"><button class="mm-btn mm-btn-sm" data-act="save-token">应用令牌</button></div>' +
+    '<div class="mm-muted" style="margin-top:10px">最近事件</div><pre class="mm-pre">' + esc((state.events || []).slice(0, 20).map((e) => ftime(e.at) + ' · ' + e.type + ' · ' + (e.detail ? JSON.stringify(e.detail) : '')).join('\n') || '暂无事件') + '</pre>' +
+    '<div class="mm-muted" style="margin-top:10px">原始状态 JSON</div><pre class="mm-pre">' + esc(JSON.stringify(state.status || {}, null, 2)) + '</pre></details></div>' +
+    '</div>';
 }
 function modalHtml() {
   const m = state.editModal;
   if (!m) return '';
-  return '<div class="mm-modal-backdrop"><div class="mm-modal"><h3>' + (m.id ? '编辑记忆' : '新增记忆') + '</h3>' +
+  return '<div class="mm-modal-backdrop" data-act="modal-backdrop"><div class="mm-modal" role="dialog" aria-modal="true"><div class="mm-modal-head"><h3>' + (m.id ? '编辑记忆' : '新增记忆') + '</h3>' +
+    '<button class="mm-btn mm-btn-ghost mm-btn-sm" data-act="close-modal" aria-label="关闭">' + ico('close', 'edit-close') + '</button></div>' +
     '<label class="mm-field">摘要（必填）<input class="mm-input" id="m-summary" value="' + esc(m.summary) + '"></label>' +
     '<label class="mm-field">详情<textarea class="mm-textarea" id="m-detail">' + esc(m.detail) + '</textarea></label>' +
     '<label class="mm-field">分类<select class="mm-select" id="m-category">' + CATEGORIES.map((c) => '<option value="' + esc(c) + '" ' + (m.category === c ? 'selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
     '<div class="mm-row" style="justify-content:flex-end"><button class="mm-btn" data-act="close-modal">取消</button><button class="mm-btn mm-btn-primary" data-act="save-memory">保存</button></div></div></div>';
 }
+function sidebarHtml(page) {
+  const st = state.status || {};
+  const ex = st.activeExpert;
+  const data = state.experts;
+  const activeEx = data && data.experts ? data.experts.find((x) => x.active) : null;
+  const theme = currentTheme();
+  const expertCard = activeEx
+    ? '<a class="mm-side-expert" href="#experts">' + avatar(activeEx.name) +
+      '<div class="mm-side-meta"><div class="mm-side-name">' + esc(activeEx.name) + '</div><div class="mm-side-sub">Rank ' + esc(activeEx.rank) + ' · ' + esc(activeEx.currentVersion || 'v0') + '</div></div>' +
+      '<span class="mm-side-dot" style="background:' + (st.engine && st.engine.reachable ? '#55c98a' : '#f06a6a') + '"></span></a>'
+    : '<a class="mm-side-expert" href="#experts"><span class="mm-side-meta"><div class="mm-side-name">尚未创建专家</div><div class="mm-side-sub">点击创建</div></span></a>';
+  return '<aside class="mm-nav">' +
+    '<div class="mm-brand"><svg class="mm-brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="7" fill="#f2a93b"></rect><path d="M6.5 12.4c1.6-3.2 3.2-3.2 4.8 0s3.2 3.2 4.8 0" stroke="#1c1303" stroke-width="1.9" fill="none" stroke-linecap="round"></path><circle cx="18.1" cy="7.4" r="1.5" fill="#1c1303"></circle></svg>' +
+    '<div><div class="mm-brand-name">MoEMem</div><span class="mm-brand-sub">Memory Gateway · v4.1</span></div></div>' +
+    '<div class="mm-nav-label">工作台</div>' +
+    PAGES.map((p) => '<a class="mm-nav-item ' + (p.id === page ? 'active' : '') + '" href="#' + p.id + '" title="' + p.label + '">' + ico(p.icon, null) + '<span>' + p.label + '</span></a>').join('') +
+    '<div class="mm-nav-spacer"></div>' + expertCard +
+    '<div class="mm-side-foot"><button class="mm-theme-btn" data-act="toggle-theme" title="切换浅色 / 深色主题" aria-label="切换主题">' + ico(theme === 'dark' ? 'sun' : 'moon', null) + '</button><span>' + esc(typeof location !== "undefined" ? location.host : "") + '</span></div>' +
+    '</aside>';
+}
 function render() {
   const root = document.getElementById('app');
   if (!root) return;
   if (state.loading && !state.status) {
-    root.innerHTML = '<div class="mm-loading-screen">' + SPINNER + '<div>正在加载 MoEMem 网关状态…</div></div>';
+    root.innerHTML = '<div class="mm-loading-screen">' + SPINNER + '<div class="mm-loading-text">正在连接 MoEMem 网关…</div></div>';
     return;
   }
   const active = document.activeElement;
@@ -352,14 +615,12 @@ function render() {
   const page = route();
   const body = { dashboard: pageDashboard, experts: pageExperts, ledger: pageLedger, settings: pageSettings }[page]();
   const errorBanner = state.error ? '<div class="mm-banner err"><span>错误：' + esc(state.error) + '</span><button class="mm-btn mm-btn-sm" data-act="retry">重试</button></div>' : '';
-  const warn = state.status?.warning ? '<div class="mm-banner warn"><span>警告：' + esc(state.status.warning) + '</span></div>' : '';
-  root.innerHTML = '<div class="mm-layout"><nav class="mm-nav" aria-label="主导航"><div class="mm-nav-brand">' + ico('brain', null) + '<span>MoEMem v4.1</span></div>' +
-    PAGES.map((p) => '<a class="mm-nav-item ' + (p.id === page ? 'active' : '') + '" href="#' + p.id + '" title="' + p.label + '">' + ico(p.icon, null) + '<span>' + p.label + '</span></a>').join('') +
-    '<div class="mm-nav-foot">127.0.0.1:8082</div></nav><main class="mm-main">' + errorBanner + warn + body + '</main></div>' +
-    modalHtml() + (state.toast ? '<div class="mm-toast ' + (state.toast.isError ? 'err' : '') + '" role="status">' + esc(state.toast.message) + '</div>' : '');
+  const warn = state.status && state.status.warning ? '<div class="mm-banner warn"><span>警告：' + esc(state.status.warning) + '</span></div>' : '';
+  root.innerHTML = '<div class="mm-shell">' + sidebarHtml(page) + '<main class="mm-main">' + errorBanner + warn + body + '</main></div>' +
+    createExpertModal() + modalHtml() + (state.toast ? '<div class="mm-toast ' + (state.toast.isError ? 'err' : '') + '" role="status">' + esc(state.toast.message) + '</div>' : '');
   if (focusId) {
     const el = document.getElementById(focusId);
-    if (el) { el.focus(); if (selStart !== null && el.setSelectionRange) try { el.setSelectionRange(selStart, selStart); } catch { /* ignore */ } }
+    if (el) { el.focus(); if (selStart !== null && el.setSelectionRange) try { el.setSelectionRange(selStart, selStart); } catch (e) {} }
   }
   applyMorphs();
 }
@@ -368,12 +629,14 @@ function render() {
 function readInput(el) { return el.type === 'checkbox' ? el.checked : (el.type === 'number' ? Number(el.value) : el.value); }
 async function withExpert(id, fn, msg, key) {
   return runAction(key, async () => {
-    if (state.experts?.activeExpertId !== id) await api('POST', '/experts/' + encodeURIComponent(id) + '/activate', {});
+    if (!state.experts || state.experts.activeExpertId !== id) {
+      await api('POST', '/experts/' + encodeURIComponent(id) + '/activate', {});
+    }
     return fn();
   }, msg);
 }
 async function loadSnaps(id) {
-  try { state.expertSnaps[id] = (await api('GET', '/experts/' + encodeURIComponent(id) + '/snapshots')).items; } catch { /* ignore */ }
+  try { state.expertSnaps[id] = (await api('GET', '/experts/' + encodeURIComponent(id) + '/snapshots')).items; } catch (e) { /* ignore */ }
 }
 function bind() {
   const root = document.getElementById('app');
@@ -388,11 +651,11 @@ function bind() {
   });
   root.addEventListener('change', async (e) => {
     const el = e.target;
-    if (el.id === 'cf-rank') state.createForm.rank = Number(el.value);
+    if (el.name === 'cf-rank') state.createForm.rank = Number(el.value);
     if (el.id === 'cf-bootstrap') state.createForm.bootstrap = el.checked;
-    if (el.dataset.cfg && state.draft) state.draft[el.dataset.cfg] = readInput(el);
+    if (el.dataset.cfg && state.draft && el.type === 'checkbox') state.draft[el.dataset.cfg] = el.checked;
     if (el.dataset.bk && state.backupDraft) state.backupDraft[el.dataset.bk] = readInput(el);
-    if (el.dataset.live === 'incognito') await runAction('incognito', () => api('POST', '/actions/incognito', { incognito: el.checked }), el.checked ? '已开启无痕' : '已退出无痕');
+    if (el.dataset.live === 'incognito') await runAction('incognito', () => api('POST', '/actions/incognito', { incognito: el.checked }), el.checked ? '已开启无痕模式' : '已退出无痕模式');
     if (el.dataset.live === 'paused') await runAction('pause', () => api('POST', '/actions/pause', { paused: el.checked }), el.checked ? '已暂停自动学习' : '已恢复自动学习');
   });
   root.addEventListener('click', async (e) => {
@@ -400,22 +663,40 @@ function bind() {
     if (tab) { state.activeTab = tab.dataset.tab; render(); return; }
     const el = e.target.closest('[data-act]');
     if (!el) return;
-    const act = el.dataset.act; const id = el.dataset.id; const ver = el.dataset.version;
+    const act = el.dataset.act;
+    const id = el.dataset.id;
+    const ver = el.dataset.version;
     const eid = id ? encodeURIComponent(id) : '';
     switch (act) {
+      case 'modal-backdrop': if (e.target === el) { state.createOpen = false; state.editModal = null; render(); } return;
       case 'toggle-pending': state.pendingExpanded = !state.pendingExpanded; render(); return;
+      case 'refresh': await refreshAll({ silent: true }); return;
       case 'retry': await refreshAll(); return;
+      case 'toggle-theme': {
+        const next = currentTheme() === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem(THEME_KEY, next); } catch (err) { /* ignore */ }
+        render(); return;
+      }
       case 'consolidate': await runAction('consolidate', () => api('POST', '/actions/consolidate', {}), '已触发记忆整理'); return;
-      case 'incognito': await runAction('incognito', () => api('POST', '/actions/incognito', { incognito: !state.status?.incognito }), '无痕状态已切换'); return;
-      case 'pause': await runAction('pause', () => api('POST', '/actions/pause', { paused: !state.status?.paused }), '学习状态已切换'); return;
+      case 'incognito': await runAction('incognito', () => api('POST', '/actions/incognito', { incognito: !(state.status && state.status.incognito) }), '无痕状态已切换'); return;
+      case 'pause': await runAction('pause', () => api('POST', '/actions/pause', { paused: !(state.status && state.status.paused) }), '学习状态已切换'); return;
       case 'cancel-job': await runAction('cancel', () => api('POST', '/actions/cancel', {}), '已发送取消信号'); return;
       case 'open-create': state.createOpen = true; render(); return;
       case 'close-create': state.createOpen = false; render(); return;
       case 'submit-create': {
         const f = state.createForm;
         if (!f.name.trim()) { showToast('请填写专家名字', true); return; }
-        const res = await runAction('create', () => api('POST', '/experts', { name: f.name.trim(), rank: Number(f.rank), initMode: f.bootstrap ? 'bootstrap' : 'zero', activate: true }), '专家已创建并切换生效', { resetDrafts: true });
-        if (res) { state.createOpen = false; state.createForm.name = ''; location.hash = '#dashboard'; render(); }
+        const wasOnboarding = Boolean(state.experts && state.experts.needsOnboarding);
+        const res = await runAction('create', () => api('POST', '/experts', {
+          name: f.name.trim(), rank: Number(f.rank), initMode: f.bootstrap ? 'bootstrap' : 'zero', activate: true,
+        }), '专家已创建并切换生效', { resetDrafts: true });
+        if (res) {
+          state.createOpen = false;
+          state.createForm = { name: '', rank: 256, bootstrap: true };
+          if (wasOnboarding) location.hash = '#dashboard';
+          render();
+        }
         return;
       }
       case 'expert-toggle':
@@ -425,6 +706,7 @@ function bind() {
       case 'expert-activate': await runAction('activate', () => api('POST', '/experts/' + eid + '/activate', {}), '已切换专家', { resetDrafts: true }); return;
       case 'expert-delete':
         if (!window.confirm('确定删除该专家及其全部记忆与权重备份吗？此操作不可撤销。')) return;
+        if (state.expanded === id) state.expanded = null;
         await runAction('delete', () => api('DELETE', '/experts/' + eid), '专家已删除', { resetDrafts: true }); return;
       case 'expert-rollback':
         if (!window.confirm('回滚到 ' + ver + '？')) return;
@@ -438,32 +720,38 @@ function bind() {
       case 'expert-import': {
         const p = (state.importPaths[id] || '').trim();
         if (!p) { showToast('请填写 .safetensors 路径', true); return; }
-        await withExpert(id, () => api('POST', '/snapshots/import', { path: p }), '已导入到该专家', 'import'); await loadSnaps(id); render(); return;
+        await withExpert(id, () => api('POST', '/snapshots/import', { path: p }), '已导入到该专家', 'import');
+        await loadSnaps(id); render(); return;
       }
-      case 'expert-bootstrap': await withExpert(id, () => api('POST', '/actions/bootstrap', {}), '白模 v0 已就绪', 'bootstrap'); await loadSnaps(id); render(); return;
+      case 'expert-bootstrap':
+        await withExpert(id, () => api('POST', '/actions/bootstrap', {}), '白模 v0 已就绪', 'bootstrap');
+        await loadSnaps(id); render(); return;
       case 'expert-reset':
         if (!window.confirm('清空该专家的个人记忆并重置到白模 v0？')) return;
-        await withExpert(id, () => api('POST', '/actions/reset-bootstrap', {}), '已重置到白模 v0', 'reset'); await loadSnaps(id); render(); return;
+        await withExpert(id, () => api('POST', '/actions/reset-bootstrap', {}), '已重置到白模 v0', 'reset');
+        await loadSnaps(id); render(); return;
       case 'save-config': {
         const d = state.draft; if (!d) return;
         await runAction('config', () => api('POST', '/config', {
-          writeMode: d.writeMode, recallMode: d.recallMode, sleepPolicy: d.sleepPolicy, sleepRejectMessage: d.sleepRejectMessage,
-          sleepQueueTimeoutMs: Number(d.sleepQueueTimeoutMs), capturePolicy: d.capturePolicy, refineAgentTurns: Boolean(d.refineAgentTurns),
+          writeMode: d.writeMode, recallMode: d.recallMode, sleepPolicy: d.sleepPolicy,
+          sleepRejectMessage: d.sleepRejectMessage, sleepQueueTimeoutMs: Number(d.sleepQueueTimeoutMs),
+          capturePolicy: d.capturePolicy, refineAgentTurns: Boolean(d.refineAgentTurns),
           frequency: { idleMinutes: Number(d.idleMinutes), scheduled: d.scheduled, scheduledTime: d.scheduledTime },
         }), '设置已保存', { resetDrafts: true }); return;
       }
       case 'save-backup': await runAction('backup', () => api('POST', '/backup', state.backupDraft), '备份设置已保存', { resetDrafts: true }); return;
-      case 'run-backup': await runAction('backupRun', () => api('POST', '/backup', { ...state.backupDraft, action: 'run' }), '已立即备份', { resetDrafts: true }); return;
+      case 'run-backup': await runAction('backupRun', () => api('POST', '/backup', Object.assign({}, state.backupDraft, { action: 'run' })), '已立即备份', { resetDrafts: true }); return;
       case 'insert-var': {
         if (!state.backupDraft) return;
         const input = document.getElementById('name-pattern');
-        const v = el.dataset.var; const cur = state.backupDraft.namePattern || '';
+        const v = el.dataset.var;
+        const cur = state.backupDraft.namePattern || '';
         const pos = input && typeof input.selectionStart === 'number' ? input.selectionStart : cur.length;
         state.backupDraft.namePattern = cur.slice(0, pos) + v + cur.slice(pos);
         updatePreview(); render(); return;
       }
       case 'save-token': {
-        state.token = document.getElementById('gw-token')?.value?.trim() || '';
+        state.token = (document.getElementById('gw-token') && document.getElementById('gw-token').value.trim()) || '';
         if (state.token) sessionStorage.setItem(TOKEN_KEY, state.token); else sessionStorage.removeItem(TOKEN_KEY);
         await refreshAll(); showToast('令牌已更新'); return;
       }
@@ -484,10 +772,14 @@ function bind() {
       }
       case 'close-modal': state.editModal = null; render(); return;
       case 'save-memory': {
-        const summary = document.getElementById('m-summary')?.value?.trim() || '';
+        const summary = (document.getElementById('m-summary') && document.getElementById('m-summary').value.trim()) || '';
         if (!summary) { showToast('摘要不能为空', true); return; }
-        const payload = { summary, detail: document.getElementById('m-detail')?.value || '', category: document.getElementById('m-category')?.value || CATEGORIES[0] };
-        if (state.editModal?.id) payload.id = state.editModal.id;
+        const payload = {
+          summary,
+          detail: (document.getElementById('m-detail') && document.getElementById('m-detail').value) || '',
+          category: (document.getElementById('m-category') && document.getElementById('m-category').value) || CATEGORIES[0],
+        };
+        if (state.editModal && state.editModal.id) payload.id = state.editModal.id;
         state.editModal = null;
         await runAction('saveMem', () => api('POST', '/memories', payload), '记忆已保存'); return;
       }
@@ -495,8 +787,16 @@ function bind() {
     }
   });
   window.addEventListener('hashchange', () => render());
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && (state.editModal || state.createOpen)) {
+      state.editModal = null; state.createOpen = false; render();
+    }
+  });
 }
 
 bind();
 refreshAll();
-setInterval(() => { if (!state.editModal && !document.activeElement?.matches?.('input,textarea,select')) refreshAll({ silent: true }); }, 8000);
+setInterval(() => {
+  const ae = document.activeElement;
+  if (!state.editModal && !(ae && ae.matches && ae.matches('input,textarea,select'))) refreshAll({ silent: true });
+}, 8000);
