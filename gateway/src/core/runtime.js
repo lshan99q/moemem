@@ -1198,6 +1198,8 @@ export class MoememRuntime {
     const localPath = path.join(this.config.stateDir, 'memory_v0_bootstrap.safetensors');
     const v0Snap = this.ledger.getSnapshot('v0', { withLedger: false });
     const match = this.findMatchingBootstrapAsset();
+    const rank = Number(this.config.engine?.memoryRank ?? 64);
+    const layers = this.config.engine?.memoryLayers || '20-35';
     return {
       ready: Boolean(match || v0Snap),
       hasLocalFile: fs.existsSync(localPath),
@@ -1205,6 +1207,9 @@ export class MoememRuntime {
       sourcePath: match ? match.path : (v0Snap ? v0Snap.path : null),
       matchesConfig: Boolean(match),
       replayRatio: Number(this.config.bootstrapPriorReplayRatio ?? 0.08),
+      rank,
+      layers,
+      rankOptions: [64, 128, 256, 512, 1024],
     };
   }
 
@@ -1251,7 +1256,29 @@ export class MoememRuntime {
   async generateBootstrap(body = {}) {
     if (!this.config.enabled) throw new ApiError(400, 'moemem is disabled');
     if (this.isSleeping()) throw new ApiError(409, 'a job is already running');
+    let rankChanged = false;
+    if (body && body.rank !== undefined && body.rank !== null && body.rank !== '') {
+      const requestedRank = Number(body.rank);
+      if (!Number.isInteger(requestedRank) || requestedRank < 1 || requestedRank > 4096) {
+        throw new ApiError(400, 'rank must be an integer between 1 and 4096');
+      }
+      const prevRank = Number(this.config.engine?.memoryRank ?? 64);
+      if (requestedRank !== prevRank) {
+        this.updateConfig({ engine: { memoryRank: requestedRank } });
+        rankChanged = true;
+      }
+    }
+    const effectiveRank = Number(this.config.engine?.memoryRank ?? 64);
     const forceTrain = Boolean(body?.forceTrain);
+    const checkEngineRankMismatch = async () => {
+      try {
+        const eng = await fetchEngineStatus(this.config, { fetchImpl: this.fetchImpl, timeoutMs: 3000 });
+        if (eng?.ok && Number.isFinite(Number(eng.rank)) && Number(eng.rank) > 0 && Number(eng.rank) !== effectiveRank) {
+          return { mismatch: true, engineRank: Number(eng.rank) };
+        }
+      } catch { /* engine offline */ }
+      return { mismatch: false, engineRank: null };
+    };
     if (!forceTrain) {
       const match = this.findMatchingBootstrapAsset();
       if (match) {
@@ -1260,14 +1287,15 @@ export class MoememRuntime {
         try {
           await reloadEngine(this.config, { path: installed.path, fetchImpl: this.fetchImpl, timeoutMs: 15000 });
           reloaded = true;
-        } catch { /* engine offline */ }
-        return { ...installed, mode: 'prebuilt', reloaded };
+        } catch { /* engine offline or rank mismatch */ }
+        const { mismatch: engineRankMismatch, engineRank } = await checkEngineRankMismatch();
+        return { ...installed, mode: 'prebuilt', reloaded, rank: effectiveRank, rankChanged, engineRankMismatch, engineRank };
       }
     }
     // Train bootstrap_prior.jsonl via trainer bootstrap mode.
     this.pipelineActive = true;
     const sleepStartedAt = this.now();
-    this.ledger.addEvent('sleep_started', { trigger: 'bootstrap', startedAt: nowIso(sleepStartedAt) }, { now: sleepStartedAt });
+    this.ledger.addEvent('sleep_started', { trigger: 'bootstrap', rank: effectiveRank, startedAt: nowIso(sleepStartedAt) }, { now: sleepStartedAt });
     try {
       const res = await this.trainer.run('bootstrap', { version: 'v0' });
       if (!res.ok) {
@@ -1277,15 +1305,16 @@ export class MoememRuntime {
       const installed = this._installBootstrapFile(outPath, { reason: 'bootstrap_trained' });
       const finishedAt = this.now();
       this.ledger.addEvent('sleep_finished', {
-        trigger: 'bootstrap', startedAt: nowIso(sleepStartedAt), finishedAt: nowIso(finishedAt),
+        trigger: 'bootstrap', rank: effectiveRank, startedAt: nowIso(sleepStartedAt), finishedAt: nowIso(finishedAt),
         durationMs: Math.max(0, finishedAt - sleepStartedAt), ok: true, version: 'v0', reason: 'bootstrap',
       }, { now: finishedAt });
       let reloaded = false;
       try {
         await reloadEngine(this.config, { path: installed.path, fetchImpl: this.fetchImpl, timeoutMs: 15000 });
         reloaded = true;
-      } catch { /* engine offline */ }
-      return { ...installed, mode: 'trained', reloaded };
+      } catch { /* engine offline or rank mismatch */ }
+      const { mismatch: engineRankMismatch, engineRank } = await checkEngineRankMismatch();
+      return { ...installed, mode: 'trained', reloaded, rank: effectiveRank, rankChanged, engineRankMismatch, engineRank };
     } finally {
       this.pipelineActive = false;
       this._notifySleepEnded();

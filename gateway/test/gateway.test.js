@@ -369,6 +369,28 @@ test('dashboard stats API, bootstrap v0 auto-init, reset-bootstrap, WebUI static
     assert.equal(appJs.includes('__ModuleLoader__'), false);
     assert.match(appJs, /pending-brain-drawer/);
     assert.match(appJs, /refineAgentTurns/);
+    assert.match(appJs, /bootstrap-rank/);
+
+    // Bootstrap rank validation + custom rank persistence
+    const badRank = await fetch(`${started.url}/api/moemem/actions/bootstrap`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer secret-token-123', 'content-type': 'application/json' },
+      body: JSON.stringify({ rank: 99999 }),
+    });
+    assert.equal(badRank.status, 400);
+
+    const bootstrap512 = path.join(dir, 'prebuilt_512.safetensors');
+    fs.writeFileSync(bootstrap512, buildFakeMoememSafetensors({ layers: '20-35', rank: 512, version: 'v0' }));
+    gw.runtime.updateConfig({ bootstrapAssetPath: bootstrap512 });
+    const bootRes = await fetch(`${started.url}/api/moemem/actions/bootstrap`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer secret-token-123', 'content-type': 'application/json' },
+      body: JSON.stringify({ rank: 512 }),
+    }).then((r) => r.json());
+    assert.equal(bootRes.ok, true);
+    assert.equal(bootRes.rank, 512);
+    assert.equal(bootRes.rankChanged, true);
+    assert.equal(gw.runtime.config.engine.memoryRank, 512);
 
     // Healthz and offline perRequestToggle fallback check
     const hz = await fetch(`${started.url}/healthz`).then((r) => r.json());
@@ -377,6 +399,7 @@ test('dashboard stats API, bootstrap v0 auto-init, reset-bootstrap, WebUI static
       headers: { authorization: 'Bearer secret-token-123' },
     }).then((r) => r.json());
     assert.equal(st.perRequestToggle, false);
+    assert.equal(st.bootstrap.rank, 512);
   } finally {
     await gw.stop();
     fs.rmSync(dir, { recursive: true, force: true });

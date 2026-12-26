@@ -23,6 +23,7 @@ const state = {
   toast: null,
   editModal: null,
   importPath: '',
+  bootstrapRank: null,
   token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || '',
   draft: null,
   backupDraft: null,
@@ -87,7 +88,11 @@ async function api(method, endpoint, body = undefined) {
 }
 
 function syncDraftFromStatus(status) {
-  if (!status || state.draft) return;
+  if (!status) return;
+  if (state.bootstrapRank === null) {
+    state.bootstrapRank = Number(status.bootstrap?.rank || status.engine?.rank || 256);
+  }
+  if (state.draft) return;
   state.draft = {
     writeMode: status.writeMode || 'auto',
     recallMode: status.recallMode || 'context_fallback',
@@ -369,6 +374,7 @@ function render() {
         <h2 class="mm-section-title">快捷操作 & 初始化白模（Bootstrap Prior v0）</h2>
         <div class="mm-pills">
           <span class="mm-pill ${bootstrap.ready ? 'ok' : 'warn'}">${bootstrap.ready ? '白模 v0 已就绪' : '白模 v0 未初始化'}</span>
+          <span class="mm-pill">配置 Rank ${esc(bootstrap.rank ?? 64)}</span>
           <span class="mm-pill">日常回放比例 ${Math.round(Number(bootstrap.replayRatio ?? 0.08) * 100)}%</span>
         </div>
       </div>
@@ -377,6 +383,20 @@ function render() {
         <button class="mm-btn ${st?.incognito ? 'mm-btn-active' : ''}" data-act="incognito" ${state.busy ? 'disabled' : ''}>${st?.incognito ? '退出无痕模式' : '开启无痕模式'}</button>
         <button class="mm-btn ${st?.paused ? 'mm-btn-active' : ''}" data-act="pause" ${state.busy ? 'disabled' : ''}>${st?.paused ? '恢复自动学习' : '暂停自动学习'}</button>
         <button class="mm-btn" data-act="reload" ${state.busy ? 'disabled' : ''}>重载引擎权重</button>
+        ${(() => {
+          const baseRanks = Array.isArray(bootstrap.rankOptions) && bootstrap.rankOptions.length ? bootstrap.rankOptions : [64, 128, 256, 512, 1024];
+          const curRank = Number(state.bootstrapRank || bootstrap.rank || 256);
+          const rankList = baseRanks.includes(curRank) ? baseRanks : [...baseRanks, curRank].sort((a, b) => a - b);
+          const rankDesc = (r) => {
+            const mb = (r * 2048 * 2 * 16 * 2 / (1024 * 1024)).toFixed(1);
+            if (r === 64) return `Rank 64 (~${mb} MB · 轻量起步)`;
+            if (r === 256) return `Rank 256 (~${mb} MB · 推荐)`;
+            if (r === 512) return `Rank 512 (~${mb} MB · 原生专家宽度)`;
+            if (r === 1024) return `Rank 1024 (~${mb} MB · 超大容量)`;
+            return `Rank ${r} (~${mb} MB)`;
+          };
+          return `<select class="mm-select" id="bootstrap-rank" title="初始化白模 Rank（决定记忆专家固定体积与容量）" ${state.busy ? 'disabled' : ''}>${rankList.map((r) => `<option value="${r}" ${r === curRank ? 'selected' : ''}>${esc(rankDesc(r))}</option>`).join('')}</select>`;
+        })()}
         <button class="mm-btn" data-act="bootstrap" ${state.busy ? 'disabled' : ''}>一键生成 / 加载白模 v0</button>
         <button class="mm-btn mm-btn-danger" data-act="reset-bootstrap" ${state.busy ? 'disabled' : ''}>重置记忆（回到白模 v0）</button>
       </div>
@@ -527,6 +547,10 @@ function bindEvents() {
 
   root.addEventListener('change', (e) => {
     const el = e.target;
+    if (el.id === 'bootstrap-rank') {
+      state.bootstrapRank = Number(el.value);
+      return;
+    }
     if (el.dataset.cfg && state.draft) {
       state.draft[el.dataset.cfg] = el.type === 'checkbox' ? el.checked : (el.type === 'number' ? Number(el.value) : el.value);
     }
@@ -558,7 +582,26 @@ function bindEvents() {
     if (act === 'pause') { await runAction('pause', () => api('POST', '/actions/pause', { paused: !state.status?.paused }), state.status?.paused ? '已恢复自动学习' : '已暂停自动学习'); return; }
     if (act === 'reload') { await runAction('reload', () => api('POST', '/actions/reload', {}), '引擎权重已重载'); return; }
     if (act === 'cancel-job') { await runAction('cancel', () => api('POST', '/actions/cancel', {}), '已发送取消信号'); return; }
-    if (act === 'bootstrap') { await runAction('bootstrap', () => api('POST', '/actions/bootstrap', {}), '白模 v0 已就绪'); return; }
+    if (act === 'bootstrap') {
+      const rank = Number(state.bootstrapRank || state.status?.bootstrap?.rank || 256);
+      state.busy = 'bootstrap';
+      render();
+      try {
+        const res = await api('POST', '/actions/bootstrap', { rank });
+        await refreshAll({ silent: true });
+        if (res.engineRankMismatch) {
+          showToast(`白模 v0 (Rank ${res.rank}) 已就绪；当前引擎为 Rank ${res.engineRank}，重启 Strata 并改 --memory-rank ${res.rank} 后生效`);
+        } else {
+          showToast(`白模 v0 (Rank ${res.rank ?? rank}) 已就绪`);
+        }
+      } catch (err) {
+        showToast(err?.message || String(err), true);
+      } finally {
+        state.busy = null;
+        render();
+      }
+      return;
+    }
     if (act === 'reset-bootstrap') {
       if (!window.confirm('确定清空个人记忆并重置到白模 v0 吗？此操作会清空当前账本记忆。')) return;
       await runAction('reset', () => api('POST', '/actions/reset-bootstrap', {}), '已重置记忆并恢复白模 v0');
