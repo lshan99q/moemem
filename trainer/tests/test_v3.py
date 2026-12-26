@@ -188,15 +188,23 @@ def test_parity_probe_files_and_reload_sequence(tmp_path):
     def chat_fn(messages, **options):
         # Return positive delta for token a, negative for b after nonzero probe.
         assert options['logprobs'] is True and options['max_tokens'] == 1
-        base = 0.0 if not state['probe'] else 1.0
-        top = [{'token': 'a', 'logprob': -1.0 + base}, {'token': 'b', 'logprob': -2.0 - base}]
+        tokens = list('abcdefghij')
+        top = []
+        for i, tok in enumerate(tokens):
+            delta = 0.0
+            if state['probe'] and tok == 'a':
+                delta = 1.0
+            elif state['probe'] and tok == 'b':
+                delta = -1.0
+            top.append({'token': tok, 'logprob': -(i + 1.0) + delta})
         return {'choices': [{'logprobs': {'content': [{'top_logprobs': top}]}}]}
+    pt_delta = {tok: (1.0 if tok == 'a' else -1.0 if tok == 'b' else 0.0) for tok in 'abcdefghij'}
     probe_path = tmp_path / 'parity_probe.safetensors'
     zero_path = tmp_path / 'parity_zero_probe.safetensors'
     res = parity.run_parity(prompts=['我几点起床？'], probe=probe_path, zero_probe=zero_path,
                             layers='0-1', rank=4, hidden=8, strata_chat_fn=chat_fn,
                             strata_reload_fn=reload_fn,
-                            pt_deltas=[{'a': 1.0, 'b': -1.0}], topk=5, pt_topk=5)
+                            pt_deltas=[pt_delta], topk=10, pt_topk=10)
     assert seen == ['parity_zero_probe.safetensors', 'parity_probe.safetensors']
     assert probe_path.exists() and zero_path.exists()
     assert res['passed'] is True
@@ -214,6 +222,21 @@ def test_parity_skip_threshold_must_be_zero(tmp_path):
                             strata_chat_fn=lambda *a, **k: {}, strata_reload_fn=lambda p: None,
                             pt_deltas=[{'a': 1.0}], strata_deltas=[{'a': 1.0}], skip_threshold=1.0)
     assert res['passed'] is False and 'skip' in res['error']
+
+
+def test_run_parity_loads_probe_into_student_expert(tmp_path):
+    student, tokenizer = make_student(layers='0-1', rank=4, hidden=8)
+    probe = tmp_path / 'probe.safetensors'
+    res = parity.run_parity(
+        prompts=['q'], probe=probe, zero_probe=tmp_path / 'zero.safetensors',
+        layers='0-1', rank=4, hidden=8, student=student, tokenizer=tokenizer,
+        strata_deltas=[{'a': 1.0}], topk=5, pt_topk=5,
+    )
+    assert 'summary' in res
+    mf = load_memory_file(probe)
+    expected = torch.from_numpy(mf.tensors['layers.0.down']).float()
+    assert torch.allclose(student.expert.down[0].detach().cpu(), expected)
+    assert float(student.expert.down.abs().max()) > 0.0
 
 
 def test_e2e_expert_init_metadata_and_kl(tmp_path):
@@ -272,6 +295,28 @@ def test_hooks_inject_at_mixer_and_early_layers_no_grad():
     assert all(p.grad is None for p in model.parameters())
     unwrap_early_layers(student._wrapped_early)
     assert not getattr(model.layers[0], '_moemem_v3_wrapped', False)
+
+
+def test_keep_hooks_and_use_memory_false_detaches():
+    torch.manual_seed(3)
+    model = TinyModel(vocab=64, hidden=8, layers=2)
+    freeze_base(model)
+    cfg = MemoryExpertConfig(layers=parse_layers('1-1'), rank=4, hidden=8)
+    expert = E2EMemoryExpert(cfg)
+    with torch.no_grad():
+        expert.down.normal_(0, 0.05)
+    student = E2EStudentModel(model, expert, device='cpu', compute_dtype=torch.float32,
+                              autocast_enabled=False, early_no_grad=True)
+    ids = torch.tensor([[2, 4, 5, 6]])
+    out, pen = student.forward_logits(ids, use_memory=True, capture_delta=True, keep_hooks=True)
+    assert student.hooks.attached
+    assert pen is not None
+    (out.float().mean() + pen).backward()
+    assert student.hooks.attached, 'hooks must survive backward replay for gradient checkpointing'
+    assert expert.down.grad is not None and float(expert.down.grad.abs().max()) > 0
+    student.forward_logits(ids, use_memory=False)
+    assert not student.hooks.attached, 'running without memory must detach leftover hooks'
+    student.hooks.detach()
 
 
 def test_hook_never_moves_expert_parameters_during_forward():
@@ -375,6 +420,9 @@ def test_e2e_trainer_trains_exports_and_resumes(tmp_path):
     assert json.loads(mf.metadata['metrics'])['epochs_run'] == 2
     # gradients changed expert parameters
     assert torch.count_nonzero(student.expert.down) > 0
+    # training leaves the base model in train mode so late-layer gradient
+    # checkpointing stays active; dropout is zero so math is unchanged
+    assert student.model.training is True
     assert any(p.epoch >= 1 for p in progresses)
     # resume from checkpoint
     student2, _ = make_student(layers='0-1', down_scale=0.0)
@@ -445,3 +493,160 @@ def test_e2e_memory_messages_and_prompt_lengths():
     tok = TinyTokenizer()
     ids = build_chat_prompt_ids(tok, s)
     assert isinstance(ids, list) and ids[0] == 2
+
+def test_build_chat_prompt_ids_prefers_reasoning_off_kwargs():
+    calls = []
+    class TemplateTok:
+        def encode(self, text, add_special_tokens=False):
+            return [7, 8]
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            calls.append(dict(kw))
+            return 'T' if kw.get('enable_thinking') is False else 'OTHER'
+    tok = TemplateTok()
+    ids = build_chat_prompt_ids(tok, [{'role': 'user', 'content': 'hi'}])
+    assert ids == [7, 8] and calls == [{'enable_thinking': False}]
+    calls2 = []
+    class EffortTok(TemplateTok):
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, reasoning_effort=None):
+            calls2.append(reasoning_effort)
+            return 'E' if reasoning_effort == 'off' else 'OTHER'
+    assert build_chat_prompt_ids(EffortTok(), [{'role': 'user', 'content': 'hi'}]) == [7, 8]
+    assert calls2 == ['off']  # enable_thinking attempt rejected, reasoning_effort fallback used
+
+
+def test_generation_input_device_uses_embedding_weight_device():
+    from moemem_trainer.e2e_model import generation_input_device
+    class Emb:
+        weight = types.SimpleNamespace(device=torch.device('cuda:1'))
+    class FakeModel:
+        def get_input_embeddings(self):
+            return Emb()
+    fallback = torch.device('cpu')
+    assert generation_input_device(FakeModel(), fallback) == torch.device('cuda:1')
+    class Broken:
+        def get_input_embeddings(self):
+            raise RuntimeError('boom')
+    assert generation_input_device(Broken(), fallback) == fallback
+    assert generation_input_device(TinyModel(), fallback) == fallback
+
+
+def test_parity_delta_map_uses_only_common_tokens():
+    base = {'a': -1.0, 'b': -2.0, 'c': -3.0}
+    probe = {'a': -0.5, 'b': -2.5, 'x': -3.5}
+    delta = parity._delta_map(base, probe, topk=2)
+    assert set(delta) == {'a', 'b'}
+    assert delta['a'] == pytest.approx(0.5) and delta['b'] == pytest.approx(-0.5)
+    # a token outside the shared maps must not leak a -30 sentinel delta
+    assert parity._delta_map(base, probe) == pytest.approx({'a': 0.5, 'b': -0.5})
+    comp = parity.compare_deltas({'a': 0.5, 'b': -0.5}, {'a': 0.5, 'b': -0.5})
+    assert comp['common_tokens'] == 2 and comp['cosine'] == pytest.approx(1.0)
+    comp_union = parity.compare_deltas({'a': 0.5, 'b': -0.5, 'z': 9.0}, {'a': 0.5, 'b': -0.5})
+    assert comp_union['common_tokens'] == 2 and comp_union['cosine'] < 0.7
+    base2 = {'a': -1.0, 'b': -2.0}
+    probe2 = {'a': -1.0, 'b': -2.0}
+    assert parity._delta_map(base2, probe2) == {'a': 0.0, 'b': 0.0}
+
+
+def test_ensure_safe_cuda_p2p_noop_without_multi_gpu(monkeypatch):
+    from moemem_trainer.e2e_model import ensure_safe_cuda_p2p
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    assert ensure_safe_cuda_p2p() is False
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
+    assert ensure_safe_cuda_p2p() is False
+
+
+def test_pipeline_v3_stops_strata_before_load_and_restarts_before_reload(tmp_path, monkeypatch):
+    from moemem_trainer import pipeline as pl
+    from moemem_trainer.runtime import Runtime
+
+    events = []
+    model_dir = tmp_path / 'fake-hf-model'
+    model_dir.mkdir()
+    ds_dir = tmp_path / 'dataset'
+    ds_dir.mkdir()
+    augment.save_augmented_dataset(ds_dir, {
+        'train': [{'kind': 'memory', 'memory_id': 'm1', 'query': '我几点起床？', 'answer': '六点半', 'memory': MEMORY}],
+        'heldout': [{'kind': 'memory', 'memory_id': 'm1', 'query': '我啥时候醒？', 'answer': '六点半', 'memory': MEMORY}],
+        'generic': [{'kind': 'generic', 'query': '1+1?', 'answer': '2'}],
+    })
+    out_path = tmp_path / 'memory_v3.safetensors'
+    ckpt_path = tmp_path / 'memory_v3_ckpt.safetensors'
+    result_path = tmp_path / 'result.json'
+
+    class FakeStrata:
+        needs_restore = False
+        def __init__(self, *args, **kwargs):
+            pass
+        def stop(self):
+            self.needs_restore = True
+            events.append('strata.stop')
+        def start_normal(self, *, wait=True):
+            self.needs_restore = False
+            events.append(('strata.start_normal', wait))
+
+    def fake_build_e2e_model(*args, **kwargs):
+        events.append('build_e2e_model')
+        student, _ = make_student(layers='0-1', rank=4, hidden=8, down_scale=0.0)
+        return student, TinyTokenizer(), student.expert.config
+
+    class FakeTrainer:
+        def __init__(self, student, tokenizer, settings):
+            self.student = student
+            self.settings = settings
+        def train(self, train_rows, heldout_rows, *, output_path, checkpoint_path, version, cancel_check=None, progress_callback=None):
+            events.append('trainer.train')
+            self.student.expert.save_trained(output_path, version=version, base_model='fake', epoch=1, metrics={'loss': 0.1})
+            return types.SimpleNamespace(output=str(output_path), checkpoint=str(checkpoint_path), metrics={'loss': 0.1}, epochs=1, epochs_run=1, resumed=False)
+
+    def fake_post_eval(chat_fn, heldout_rows, generic_rows, **kwargs):
+        events.append('post_eval')
+        return {'ok': True, 'passed': True, 'heldout_accuracy': 1.0, 'heldout_correct': 1, 'heldout_total': 1, 'generic_accuracy': 1.0, 'generic_total': 1, 'generic_ok': True, 'contaminated': False}
+
+    monkeypatch.setattr(pl, 'StrataLifecycle', FakeStrata)
+    monkeypatch.setattr('moemem_trainer.e2e_model.build_e2e_model', fake_build_e2e_model)
+    monkeypatch.setattr('moemem_trainer.e2e_train.E2ETrainer', FakeTrainer)
+    monkeypatch.setattr('moemem_trainer.e2e_train.post_train_eval_http', fake_post_eval)
+
+    job = {
+        'job_id': 'test-v3-lifecycle',
+        'mode': 'train',
+        'state_dir': str(tmp_path / 'state'),
+        'result': str(result_path),
+        'api': {'base_url': 'http://127.0.0.1:8081', 'model': 'fake'},
+        'settings': {'trainer': 'e2e-v3', 'model_path': str(model_dir), 'layers': '0-1', 'rank': 4, 'epochs': 1},
+        'train': {
+            'trainer': 'e2e-v3',
+            'version': 'v3',
+            'output': str(out_path),
+            'checkpoint': str(ckpt_path),
+            'augmented_dataset': str(ds_dir),
+            'memories': [MEMORY],
+        },
+    }
+    pipe = pl.Pipeline(job, runtime=Runtime())
+    monkeypatch.setattr(pipe, '_reload_weights', lambda p: (events.append('reload') or True, None))
+    rc = pipe.run()
+    assert rc == 0
+    assert events == ['strata.stop', 'build_e2e_model', 'trainer.train', ('strata.start_normal', True), 'reload', 'post_eval']
+
+
+def test_ensure_chat_template_prefers_checkpoint_then_package(tmp_path):
+    from moemem_trainer.chat_template import ensure_chat_template
+    class Tok:
+        chat_template = None
+    t = Tok()
+    compat = tmp_path / 'tokenizer-compat'
+    compat.mkdir()
+    (compat / 'chat_template.jinja').write_text('{{ messages }}', encoding='utf-8')
+    ensure_chat_template(t, tmp_path)
+    assert t.chat_template == '{{ messages }}'
+    t2 = Tok()
+    empty = tmp_path / 'empty'
+    empty.mkdir()
+    ensure_chat_template(t2, empty)
+    assert 'Reasoning effort' in t2.chat_template
+    t3 = Tok()
+    t3.chat_template = 'preset'
+    ensure_chat_template(t3, tmp_path)
+    assert t3.chat_template == 'preset'

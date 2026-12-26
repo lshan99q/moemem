@@ -1676,7 +1676,7 @@ index bbb2e6e..0643209 100644
  }  // namespace strata::prefill
 -
 diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
-index 6aedc6f..302febe 100644
+index 6aedc6f..6b482c3 100644
 --- a/engine/src/program/generate.cpp
 +++ b/engine/src/program/generate.cpp
 @@ -37,6 +37,7 @@
@@ -1785,13 +1785,41 @@ index 6aedc6f..302febe 100644
              (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
              std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
                                   "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
-@@ -26519,6 +26558,15 @@ int main(int argc, char** argv) {
+@@ -26519,6 +26558,43 @@ int main(int argc, char** argv) {
                  std::fflush(stdout);
                  continue;
              }
 +            if (line.rfind("MEM", 0) == 0) {   // MoEMem: MEMINFO / MEMLOAD / MEMCAPTURE / MEMFLUSH
 +                std::string mresp;
 +                if (strata::kernels::memory_expert_command(line, mresp, batch_on())) {
++                    if (mresp.rfind("MEMLOADED ", 0) == 0) {
++                        // MoEMem: weights changed in place, so invalidate live/parked/slot prefix
++                        // caches whose KV/GDN states were computed under the previous weights.
++                        df2.reset();
++                        strata::core::session_zero(ss, g, nullptr, main_cs);
++                        for (size_t i = 0; i < stages.size(); ++i) {
++                            const strata::core::OnDevice on(stages[i]->dev);
++                            strata::core::session_zero(stages[i]->ss, g, nullptr, stages[i]->stream);
++                        }
++                        sample_main_kv_stream(true);
++                        live_ok = false;
++                        checks.clear();
++                        tail_ckpt_len = -1;
++                        const size_t n_parked = conversations.clear() + spill_clear();
++                        size_t n_slots = 0;
++                        for (size_t bi = 0; bi < bs.size(); ++bi) {
++                            BSlot& sl = bs[bi];
++                            if (!sl.active && sl.cached) {
++                                sl.cached = false;
++                                sl.partial = false;
++                                sl.checks.clear();
++                                release_slot_shared_kv((int) bi);
++                                ++n_slots;
++                            }
++                        }
++                        std::fprintf(stderr, "strata serve: MEMLOAD invalidated prefix caches (parked=%zu, slots=%zu)\n",
++                                     n_parked, n_slots);
++                    }
 +                    std::printf("%s\n", mresp.c_str());
 +                    std::fflush(stdout);
 +                    continue;
@@ -1801,7 +1829,7 @@ index 6aedc6f..302febe 100644
              // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
              // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
              if (!adapt_tick(true)) {
-@@ -27496,10 +27544,13 @@ int main(int argc, char** argv) {
+@@ -27496,10 +27572,13 @@ int main(int argc, char** argv) {
              }
              int64_t resume = 0;
              bool from_live = false;
@@ -1817,7 +1845,7 @@ index 6aedc6f..302febe 100644
  #endif
                  if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                  for (const ConvCheckpoint& c : checks)
-@@ -27515,9 +27566,9 @@ int main(int argc, char** argv) {
+@@ -27515,9 +27594,9 @@ int main(int argc, char** argv) {
              int lent_slot = -1;
              int64_t moved_in = -1;
  #ifdef STRATA_WITH_LOOP
@@ -1829,7 +1857,7 @@ index 6aedc6f..302febe 100644
  #endif
                  for (int b = 0; b < (int) bs.size(); ++b) {
                      if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
-@@ -27543,7 +27594,7 @@ int main(int argc, char** argv) {
+@@ -27543,7 +27622,7 @@ int main(int argc, char** argv) {
              ConvCheckpoint::PromptPlan resume_plan;
              int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
              const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
@@ -1838,7 +1866,7 @@ index 6aedc6f..302febe 100644
                  for (int b = 0; b < (int) bs.size(); ++b) {
                      const BSlot& sl = bs[(size_t) b];
                      const bool idle_source = !sl.active && sl.cached;
-@@ -29131,6 +29182,7 @@ int main(int argc, char** argv) {
+@@ -29131,6 +29210,7 @@ int main(int argc, char** argv) {
              // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
              static const bool no_short = ::strata::program::RuntimeConfig::value("STRATA_CKPT_REREAD") != nullptr;
              int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
@@ -1846,7 +1874,7 @@ index 6aedc6f..302febe 100644
              if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
                  short_read_off_once = false;
                  req_short_read = 0;
-@@ -30238,6 +30290,7 @@ int main(int argc, char** argv) {
+@@ -30238,6 +30318,7 @@ int main(int argc, char** argv) {
                  // the first run of a BGEN with co-reads: the waiting prompts are read in the same layer-major pass
                  bool co_tried = false;
                  auto co_run = [&](int64_t q, int64_t r, std::string& ce) -> bool {
@@ -1854,7 +1882,7 @@ index 6aedc6f..302febe 100644
                      using PSeg = strata::prefill::Prefill::Seg;
                      std::vector<PSeg> segs;
                      PSeg lead;
-@@ -30267,6 +30320,7 @@ int main(int argc, char** argv) {
+@@ -30267,6 +30348,7 @@ int main(int argc, char** argv) {
                          return ok;
                      };
                      auto run_lead = [&]() {
@@ -1862,7 +1890,7 @@ index 6aedc6f..302febe 100644
  #ifdef STRATA_WITH_LOOP
                          if (req_la.loaded())
                              sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-@@ -30444,6 +30498,7 @@ int main(int argc, char** argv) {
+@@ -30444,6 +30526,7 @@ int main(int argc, char** argv) {
                  };
                  bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                  auto run = [&](int64_t q, int64_t r) -> bool {
@@ -1870,7 +1898,7 @@ index 6aedc6f..302febe 100644
                      if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                      if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                      bool run_ok;
-@@ -30493,6 +30548,7 @@ int main(int argc, char** argv) {
+@@ -30493,6 +30576,7 @@ int main(int argc, char** argv) {
                  // what else is on the GPU).
                  bool last_conc_green = false;
                  auto run_conc = [&](int64_t q, int64_t r) -> bool {

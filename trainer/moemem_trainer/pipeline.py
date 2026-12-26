@@ -428,11 +428,6 @@ class Pipeline:
             log_dir=capture_root,
         )
         self._strata = strata
-        self._raise_if_cancelled("cancelled before starting Strata")
-        self._emit_progress("augment", 0.0, "starting Strata in normal mode for v3 augmentation")
-        strata.start_normal(wait=True)
-        self._raise_if_cancelled("cancelled after starting Strata")
-
         chat_fn = augment.make_http_chat_fn(
             self.api_base, self.api_key, model=self.model
         )
@@ -446,6 +441,11 @@ class Pipeline:
             generic_train = dataset_dir / "generic_train.jsonl"
             generic_rows = augment.read_jsonl(generic_train) if generic_train.exists() else []
         else:
+            self._raise_if_cancelled("cancelled before starting Strata")
+            self._emit_progress("augment", 0.0, "starting Strata in normal mode for v3 augmentation")
+            strata.start_normal(wait=True)
+            self._raise_if_cancelled("cancelled after starting Strata")
+
             def on_augment(phase: str, done: int, total: int, message: str) -> None:
                 self._raise_if_cancelled("cancelled during v3 augmentation")
                 frac = (done / max(1, total)) if total else 0.0
@@ -475,43 +475,66 @@ class Pipeline:
                 f"v3 base model path does not exist: {model_path} "
                 "(set job.train.model_path or MOEMEM_MODEL_PATH)"
             )
-        self._emit_progress("load", 0.35, f"loading 4-bit base model {model_path}")
-        student, tokenizer, config = build_e2e_model(
-            model_path,
-            layers=settings.layers,
-            rank=int(settings.rank),
-            base_model=settings.base_model,
-            version=version,
-            device_map=settings.device_map,
-            load_in_4bit=bool(settings.load_in_4bit),
-            gate_b_init=float(settings.gate_b_init),
-        )
-        self._raise_if_cancelled("cancelled after loading base model")
+        # Free dual-V100 VRAM held by Strata before loading the 4-bit PyTorch base.
+        self._emit_progress("load", 0.34, "stopping Strata to free GPU VRAM for v3 training")
+        strata.stop()
+        self._raise_if_cancelled("cancelled after stopping Strata")
 
-        trainer = E2ETrainer(student, tokenizer, settings)
-
-        def on_train(progress: Any) -> None:
-            frac = (int(progress.epoch) - 1 + 0.5) / max(1, int(progress.epochs))
-            extra = ""
-            if progress.heldout_accuracy is not None:
-                extra = f" heldout={progress.heldout_accuracy:.3f}"
-            self._emit_progress(
-                "train",
-                0.40 + 0.50 * min(1.0, max(0.0, frac)),
-                f"epoch {progress.epoch}/{progress.epochs} step {progress.step}/{progress.total_steps} "
-                f"loss={progress.loss:.5f}{extra}",
+        student = None
+        tokenizer = None
+        trainer = None
+        try:
+            self._emit_progress("load", 0.35, f"loading 4-bit base model {model_path}")
+            student, tokenizer, config = build_e2e_model(
+                model_path,
+                layers=settings.layers,
+                rank=int(settings.rank),
+                base_model=settings.base_model,
+                version=version,
+                device_map=settings.device_map,
+                load_in_4bit=bool(settings.load_in_4bit),
+                gate_b_init=float(settings.gate_b_init),
             )
+            self._raise_if_cancelled("cancelled after loading base model")
 
-        outcome = trainer.train(
-            train_rows,
-            heldout_rows,
-            output_path=output_path,
-            checkpoint_path=checkpoint_path,
-            version=version,
-            cancel_check=self.cancel.is_cancelled,
-            progress_callback=on_train,
-        )
+            trainer = E2ETrainer(student, tokenizer, settings)
+
+            def on_train(progress: Any) -> None:
+                frac = (int(progress.epoch) - 1 + 0.5) / max(1, int(progress.epochs))
+                extra = ""
+                if progress.heldout_accuracy is not None:
+                    extra = f" heldout={progress.heldout_accuracy:.3f}"
+                self._emit_progress(
+                    "train",
+                    0.40 + 0.50 * min(1.0, max(0.0, frac)),
+                    f"epoch {progress.epoch}/{progress.epochs} step {progress.step}/{progress.total_steps} "
+                    f"loss={progress.loss:.5f}{extra}",
+                )
+
+            outcome = trainer.train(
+                train_rows,
+                heldout_rows,
+                output_path=output_path,
+                checkpoint_path=checkpoint_path,
+                version=version,
+                cancel_check=self.cancel.is_cancelled,
+                progress_callback=on_train,
+            )
+        finally:
+            # Release the 4-bit base model and CUDA cache before Strata restarts.
+            del trainer, student, tokenizer
+            import gc
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
         self._raise_if_cancelled("cancelled after v3 training")
+        self._emit_progress("restart", 0.91, "starting Strata in normal mode after v3 training")
+        strata.start_normal(wait=True)
+        self._raise_if_cancelled("cancelled after Strata restart")
         self._emit_progress("reload", 0.92, f"reloading v3 weights from {output_path}")
         reloaded, reload_error = self._reload_weights(output_path)
         if not reloaded:

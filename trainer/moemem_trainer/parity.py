@@ -22,7 +22,7 @@ PARITY_PROMPTS = [
     "我最喜欢喝什么？",
     "我的猫叫什么名字？",
 ]
-DEFAULT_TOP_K = 10
+DEFAULT_TOP_K = 20
 DEFAULT_COMPARE_PT_K = 32
 DEFAULT_COSINE_THRESHOLD = 0.70
 DEFAULT_TOP5_THRESHOLD = 0.60
@@ -110,17 +110,32 @@ def pytorch_next_logprobs(student: Any, tokenizer: Any, prompt: str, *, use_memo
     return _log_softmax_map(logits[0, -1, :], tokenizer, topk)
 
 
-def _delta_map(base: Mapping[str, float], probe: Mapping[str, float]) -> dict[str, float]:
-    keys = set(base) | set(probe)
-    return {key: float(probe.get(key, -30.0)) - float(base.get(key, -30.0)) for key in keys}
+def _truncate_logprobs(mapping: Mapping[str, float], topk: int | None) -> dict[str, float]:
+    if topk is None:
+        return {str(k): float(v) for k, v in mapping.items()}
+    ranked = sorted(mapping.items(), key=lambda kv: (-float(kv[1]), str(kv[0])))
+    return {str(k): float(v) for k, v in ranked[: max(0, int(topk))]}
 
 
-def pytorch_deltas(student: Any, tokenizer: Any, prompts: Sequence[str] = PARITY_PROMPTS, *, topk: int = DEFAULT_COMPARE_PT_K) -> list[dict[str, float]]:
+def _delta_map(base: Mapping[str, float], probe: Mapping[str, float], *, topk: int | None = None) -> dict[str, float]:
+    """Log-probability change of every token observed in BOTH base and probe top-k.
+
+    Tokens missing from one side are censored, not a -30 logprob: inventing a value for
+    a token that only entered the probe's top-k would turn every newly surfaced token
+    into a huge spurious delta and dominate cosine / overlap metrics.
+    """
+    base_cut = _truncate_logprobs(base, topk)
+    probe_cut = _truncate_logprobs(probe, topk)
+    keys = set(base_cut) & set(probe_cut)
+    return {key: float(probe_cut[key]) - float(base_cut[key]) for key in sorted(keys)}
+
+
+def pytorch_deltas(student: Any, tokenizer: Any, prompts: Sequence[str] = PARITY_PROMPTS, *, topk: int = DEFAULT_COMPARE_PT_K, delta_topk: int | None = None) -> list[dict[str, float]]:
     out: list[dict[str, float]] = []
     for prompt in prompts:
         base = pytorch_next_logprobs(student, tokenizer, prompt, use_memory=False, topk=topk)
         probe = pytorch_next_logprobs(student, tokenizer, prompt, use_memory=True, topk=topk)
-        out.append(_delta_map(base, probe))
+        out.append(_delta_map(base, probe, topk=topk if delta_topk is None else delta_topk))
     return out
 
 
@@ -220,17 +235,21 @@ def compare_deltas(
     top5_threshold: float = DEFAULT_TOP5_THRESHOLD,
     top10_threshold: float = DEFAULT_TOP10_THRESHOLD,
 ) -> dict[str, Any]:
+    pt_delta = {str(k): float(v) for k, v in pt_delta.items()}
+    strata_delta = {str(k): float(v) for k, v in strata_delta.items()}
+    common = set(pt_delta) & set(strata_delta)
     keys = sorted(set(pt_delta) | set(strata_delta))
-    va = [float(pt_delta.get(k, 0.0)) for k in keys]
-    vb = [float(strata_delta.get(k, 0.0)) for k in keys]
+    va = [pt_delta.get(k, 0.0) for k in keys]
+    vb = [strata_delta.get(k, 0.0) for k in keys]
     cosine = _cosine(va, vb)
     top5_pt, top5_st = _top(pt_delta, 5), _top(strata_delta, 5)
     top5_overlap = len(set(top5_pt) & set(top5_st)) / 5.0
     top10_pt, top10_st = _top(pt_delta, 10), _top(strata_delta, 10)
-    top10_overlap = len(set(top10_pt) & set(top10_st)) / max(1, min(len(top10_pt), len(top10_st)))
+    top10_overlap = len(set(top10_pt) & set(top10_st)) / 10.0
     passed = bool(cosine >= float(threshold) or top5_overlap >= float(top5_threshold))
     return {
         "cosine": round(cosine, 6),
+        "common_tokens": len(common),
         "top5_overlap": round(top5_overlap, 4),
         "top10_overlap": round(top10_overlap, 4),
         "passed": passed,
@@ -310,14 +329,18 @@ def run_parity(
         progress("reloading nonzero probe")
         strata_reload_fn(probe)
         after = [strata_next_logprobs(strata_chat_fn, p, topk=topk) for p in prompt_list]
-        strata_maps = [_delta_map(a, b) for a, b in zip(base, after)]
+        strata_maps = [_delta_map(a, b, topk=topk) for a, b in zip(base, after)]
     else:
         strata_maps = [dict(x) for x in strata_deltas]
     if pt_deltas is None:
         if student is None or tokenizer is None:
             return {"passed": False, "error": "student and tokenizer (or pt_deltas) are required"}
+        loader = getattr(getattr(student, "expert", None), "load_safetensors", None)
+        if callable(loader):
+            progress("loading probe into PyTorch expert")
+            loader(probe, strict_config=True)
         progress("computing PyTorch probe deltas")
-        pt_maps = pytorch_deltas(student, tokenizer, prompt_list, topk=pt_topk)
+        pt_maps = pytorch_deltas(student, tokenizer, prompt_list, topk=pt_topk, delta_topk=topk)
     else:
         pt_maps = [dict(x) for x in pt_deltas]
     if len(pt_maps) != len(strata_maps) or len(pt_maps) != len(prompt_list):

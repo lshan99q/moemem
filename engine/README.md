@@ -33,7 +33,7 @@ Strata 源码与 DFlash2 配置的机器上复现「记忆专家」推理路径�
    - capture：每层每 device 一个 `[MAX_CAP_TOKENS, hidden]` float32 滚动尾部缓冲（默认 128，环境变量
      `STRATA_MOEMEM_CAPTURE_MAX_TOKENS` 可设 1..512），`MEMCAPTURE 0|1` 通过 device 标志生效（graph replay 安全），
      `STRATA_MOEMEM_CAPTURE=1` 启动即开启，`STRATA_MOEMEM_DISABLE=1` 只采集不应用；`MEMCAPCLEAR` 清零计数；
-   - `MEMLOAD` 在 `batch_on()` 时返回 `MERR busy`，校验 `layers/rank/hidden` 与启动配置一致后异步复制；
+   - `MEMLOAD` 在 `batch_on()` 时返回 `MERR busy`，校验 `layers/rank/hidden` 与启动配置一致后异步复制，并在 `MEMLOADED` 后清空 live/parked/idle-slot KV/GDN 前缀缓存避免旧权重串味；
    - `MEMFLUSH <dir>` 写 `cap_<L>.f32`（`[tokens, hidden]` raw little-endian float32）与带 `tokens` 的 `capture.json`。
 
 ## 环境与构建

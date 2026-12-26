@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import json
+import logging
 import math
+import os
 from typing import Any, Mapping, Sequence
 
 import torch
@@ -219,6 +223,24 @@ def infer_expert_device(model: Any, layers: Sequence[int]) -> torch.device:
     return torch.device("cpu")
 
 
+def generation_input_device(model: Any, fallback: torch.device) -> torch.device:
+    """Return the device that owns the input embedding table.
+
+    Keeps generated ``input_ids``/``attention_mask`` on the embedding device even
+    when the memory expert lives on the other GPU in a balanced device map.
+    """
+    getter = getattr(model, "get_input_embeddings", None)
+    if callable(getter):
+        try:
+            emb = getter()
+            weight = getattr(emb, "weight", None)
+            if weight is not None and hasattr(weight, "device"):
+                return weight.device
+        except Exception:
+            pass
+    return fallback
+
+
 class E2EStudentModel:
     """Binds a frozen base model and an E2E memory expert on the exact mixer inputs."""
 
@@ -247,15 +269,30 @@ class E2EStudentModel:
             return torch.autocast(device_type="cuda", dtype=self.compute_dtype)
         return contextlib.nullcontext()
 
-    def forward_logits(self, input_ids: torch.Tensor, *, use_memory: bool = True, capture_delta: bool = False):
+    def forward_logits(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        use_memory: bool = True,
+        capture_delta: bool = False,
+        keep_hooks: bool = False,
+    ):
+        """Run the base model with optional memory injection.
+
+        With gradient checkpointing enabled, ``backward()`` replays the layer
+        forwards and needs the memory hooks attached during that replay, so
+        training passes ``keep_hooks=True`` and detaches after ``backward()``.
+        """
         self.expert.reset_capture(bool(use_memory and capture_delta))
         if use_memory:
             self.hooks.attach()
+        else:
+            self.hooks.detach()
         try:
             with self._autocast_ctx():
                 out = self.model(input_ids=input_ids, use_cache=False)
         finally:
-            if use_memory:
+            if use_memory and not keep_hooks:
                 self.hooks.detach()
         if hasattr(out, "logits"):
             logits = out.logits
@@ -280,6 +317,7 @@ class E2EStudentModel:
     def generate(self, input_ids: torch.Tensor, *, max_new_tokens: int = 64, eos_token_id: int | None = None, pad_token_id: int | None = None) -> torch.Tensor:
         self.hooks.attach()
         try:
+            input_ids = input_ids.to(device=generation_input_device(self.model, self.device))
             attention_mask = torch.ones_like(input_ids)
             kwargs: dict[str, Any] = {
                 "input_ids": input_ids, "attention_mask": attention_mask,
@@ -333,6 +371,76 @@ def kl_topk_loss(
     return kl * (t * t)
 
 
+LOG = logging.getLogger(__name__)
+
+
+def ensure_safe_cuda_p2p() -> bool:
+    """Disable CUDA peer-to-peer DMA when cross-GPU copies corrupt data.
+
+    Some dual-GPU hosts without ``iommu=pt`` report ``can_access_peer=True``
+    while peer DMA silently zeroes cross-GPU copies.  Probe a tiny tensor
+    copy once; only call ``cudaDeviceDisablePeerAccess`` if corruption is
+    actually observed.  Returns True iff P2P was disabled.
+    """
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        return False
+    n = torch.cuda.device_count()
+    corrupted = False
+    probe = torch.arange(1, 17, dtype=torch.float32)
+    for src in range(n):
+        for dst in range(n):
+            if src == dst:
+                continue
+            t_src = probe.to(f"cuda:{src}")
+            t_dst = t_src.to(f"cuda:{dst}")
+            torch.cuda.synchronize(src)
+            torch.cuda.synchronize(dst)
+            if not torch.equal(t_dst.cpu(), probe):
+                corrupted = True
+                break
+        if corrupted:
+            break
+    if not corrupted:
+        return False
+    lib = None
+    for soname in ("libcudart.so.12", "libcudart.so.11", "libcudart.so"):
+        try:
+            lib = ctypes.CDLL(soname)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        LOG.warning("CUDA P2P copy corruption detected but libcudart could not be loaded")
+        return False
+    lib.cudaSetDevice.argtypes = [ctypes.c_int]
+    lib.cudaDeviceCanAccessPeer.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+    lib.cudaDeviceDisablePeerAccess.argtypes = [ctypes.c_int]
+    disabled_any = False
+    for src in range(n):
+        lib.cudaSetDevice(src)
+        for dst in range(n):
+            if src == dst:
+                continue
+            can = ctypes.c_int(0)
+            lib.cudaDeviceCanAccessPeer(ctypes.byref(can), src, dst)
+            if can.value:
+                rc = lib.cudaDeviceDisablePeerAccess(dst)
+                if rc == 0:
+                    disabled_any = True
+    # Re-verify that cross-GPU copies now match via host staging.
+    for src in range(n):
+        for dst in range(n):
+            if src == dst:
+                continue
+            t_dst = probe.to(f"cuda:{src}").to(f"cuda:{dst}")
+            torch.cuda.synchronize(dst)
+            if not torch.equal(t_dst.cpu(), probe):
+                raise RuntimeError(f"cross-GPU copy cuda:{src}->cuda:{dst} still corrupted after disabling P2P")
+    if disabled_any:
+        LOG.warning("disabled broken CUDA P2P peer access after detecting cross-GPU copy corruption")
+    return disabled_any
+
+
 def load_4bit_base(
     model_path: str,
     *,
@@ -341,9 +449,21 @@ def load_4bit_base(
     compute_dtype: torch.dtype = torch.float16,
 ):
     """Load the HuggingFace Qwen4 base, optionally in bitsandbytes NF4 4-bit."""
+    if is_qwen4_model_path(model_path):
+        if not load_in_4bit:
+            raise RuntimeError(
+                "Qwen4MoE base must be loaded 4-bit via the custom per-expert "
+                "NF4 loader (load_in_4bit=False is unsupported)"
+            )
+        from .qwen4_loader import load_qwen4_4bit_base
+        return load_qwen4_4bit_base(
+            model_path, device_map=device_map, compute_dtype=compute_dtype
+        )
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
+    from .chat_template import ensure_chat_template
+    ensure_chat_template(tokenizer, model_path)
     kwargs: dict[str, Any] = {
         "local_files_only": True, "trust_remote_code": True,
         "torch_dtype": compute_dtype, "device_map": device_map,
@@ -357,6 +477,19 @@ def load_4bit_base(
         )
     model = AutoModelForCausalLM.from_pretrained(model_path, **kwargs)
     return model, tokenizer
+
+
+def is_qwen4_model_path(model_path: str) -> bool:
+    """Detect an official Qwen4MoE checkpoint from its local config.json."""
+    config_path = os.path.join(str(model_path), "config.json")
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return False
+    if cfg.get("model_type") == "qwen4_moe":
+        return True
+    return any("Qwen4Moe" in str(arch) for arch in (cfg.get("architectures") or []))
 
 
 def infer_hidden_size(model: Any) -> int:
@@ -384,6 +517,8 @@ def build_e2e_model(
     freeze: bool = True,
 ):
     """Load the shared 4-bit base and attach a fresh v3 memory expert."""
+    if str(device_map).lower() != "cpu":
+        ensure_safe_cuda_p2p()
     model, tokenizer = load_4bit_base(model_path, load_in_4bit=load_in_4bit, device_map=device_map)
     # v3 training requires gradient checkpointing on the trainable late layers.
     try:

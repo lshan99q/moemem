@@ -150,10 +150,28 @@ def build_chat_prompt_ids(tokenizer: Any, messages: Sequence[Mapping[str, Any]])
     text = None
     template = getattr(tokenizer, "apply_chat_template", None)
     if callable(template):
-        try:
-            text = template([dict(m) for m in messages], tokenize=False, add_generation_prompt=True)
-        except Exception:
-            text = None
+        # Strata serves Qwen4 with reasoning_effort=off; the HF template defaults
+        # to high reasoning and would inject extra system text + an open  thinking
+        # block, breaking teacher/student/Strata parity.  Prefer enable_thinking
+        # (same output as reasoning_effort='off' on Qwen4), then reasoning_effort.
+        attempts = (
+            {"enable_thinking": False},
+            {"reasoning_effort": "off"},
+            {},
+        )
+        for extra in attempts:
+            try:
+                candidate = template(
+                    [dict(m) for m in messages],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    **extra,
+                )
+            except Exception:
+                continue
+            if isinstance(candidate, str) and candidate:
+                text = candidate
+                break
     if not isinstance(text, str) or not text:
         parts = []
         for m in messages:
@@ -399,9 +417,9 @@ class E2ETrainer:
         n = int(ans_ids.shape[0])
         is_generic = sample["kind"] == "generic"
         if is_generic:
-            logits, delta_pen = self.student.forward_logits(ids, use_memory=True, capture_delta=True)
+            logits, delta_pen = self.student.forward_logits(ids, use_memory=True, capture_delta=True, keep_hooks=True)
         else:
-            logits = self.student.forward_logits(ids, use_memory=True, capture_delta=False)
+            logits = self.student.forward_logits(ids, use_memory=True, capture_delta=False, keep_hooks=True)
             delta_pen = None
         start = max(0, prompt_len - 1)
         answer_logits = logits[0, start:start + n, :]
@@ -454,6 +472,11 @@ class E2ETrainer:
         torch.manual_seed(int(s.seed))
         random.seed(int(s.seed))
         optimizer = self._setup_optimizer()
+        # Late-layer gradient checkpointing only activates in training mode
+        # (model.eval() in freeze_base disables it).
+        base_model = getattr(self.student, "model", None)
+        if base_model is not None:
+            base_model.train()
         eff_epochs = s.effective_epochs()
         total_steps = max(1, math.ceil(len(self.train_samples) / max(1, int(s.grad_accum))) * eff_epochs)
         best_acc = -1.0
@@ -479,7 +502,12 @@ class E2ETrainer:
                     break
                 sample = self.train_samples[idx]
                 loss, m = self._sample_loss(sample)
-                (loss / max(1, int(s.grad_accum))).backward()
+                try:
+                    (loss / max(1, int(s.grad_accum))).backward()
+                finally:
+                    # Memory hooks must stay attached through backward so
+                    # gradient-checkpoint replay sees identical deltas.
+                    self.student.hooks.detach()
                 for key in sums:
                     sums[key] += float(m.get(key, 0.0))
                 count += 1
@@ -509,7 +537,13 @@ class E2ETrainer:
                 "learning_rate": float(s.learning_rate), "trainer": "e2e-v3",
             }
             if self.heldout_rows:
-                ev = evaluate_heldout(self.student, self.tokenizer, self.heldout_rows, max_new_tokens=int(s.max_new_tokens))
+                if base_model is not None:
+                    base_model.eval()
+                try:
+                    ev = evaluate_heldout(self.student, self.tokenizer, self.heldout_rows, max_new_tokens=int(s.max_new_tokens))
+                finally:
+                    if base_model is not None:
+                        base_model.train()
                 acc = float(ev["accuracy"])
                 metrics["heldout_accuracy"] = round(acc, 4)
                 metrics["heldout_correct"] = int(ev["correct"])
