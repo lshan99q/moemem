@@ -1,9 +1,9 @@
 /**
  * Ultra-thin DSH composer dock Popover for MoEMem v4.0 (spec §4.3).
- * ONLY 4 controls: 记忆专家开关, 无痕开关, 召回模式下拉, 打开管理面板 (8082/ui) 外链.
+ * ONLY 4 controls: 记忆专家开关, 无痕开关, 召回模式下拉, 打开管理面板 (8083/ui) 外链.
  */
 const STORAGE_KEY = 'moemem.toggle.v1';
-const DEFAULT_UI_URL = 'http://127.0.0.1:8082/ui';
+const DEFAULT_UI_URL = 'http://127.0.0.1:8083/ui';
 
 function loadLocalState() {
   try {
@@ -55,7 +55,7 @@ if (typeof globalThis !== 'undefined' && globalThis.__ModuleLoader__ && typeof g
         'mode.hybrid': '双轨',
         'mode.context_fallback': '上下文兜底',
         'mode.off': '全关',
-        'link.panel': '打开管理面板 (8082/ui) ↗',
+        'link.panel': '打开管理面板 (8083/ui) ↗',
       };
       const EN = {
         'dock.label': 'Memory',
@@ -68,7 +68,7 @@ if (typeof globalThis !== 'undefined' && globalThis.__ModuleLoader__ && typeof g
         'mode.hybrid': 'Hybrid',
         'mode.context_fallback': 'Context Fallback',
         'mode.off': 'Off',
-        'link.panel': 'Open Admin Panel (8082/ui) ↗',
+        'link.panel': 'Open Admin Panel (8083/ui) ↗',
       };
       const CSS = [
         '.mmt-wrap{position:relative;display:inline-flex;align-items:center;}',

@@ -2,4 +2,4 @@
     - id: moemem-toggle
       name: 'dsh-moemem-toggle'
       config:
-        gatewayUrl: 'http://127.0.0.1:8082'
+        gatewayUrl: 'http://127.0.0.1:8083'

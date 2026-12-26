@@ -460,6 +460,10 @@ class Pipeline:
         settings = E2ETrainSettings.from_job(
             settings_raw, engine=engine, train=train_job
         )
+        if settings.best_epoch_selection:
+            # Best-epoch selection needs the per-epoch checkpoints even when
+            # the in-loop held-out evaluator is disabled or sparse.
+            settings.save_all_epochs = True
         if not settings.model_path:
             settings.model_path = str(
                 train_job.get("model_path")
@@ -498,6 +502,12 @@ class Pipeline:
         chat_fn = augment.make_http_chat_fn(
             self.api_base, self.api_key, model=self.model
         )
+        memory_terms: list[str] = []
+        for memory in memories:
+            for key in ("summary", "detail", "category"):
+                value = str(memory.get(key) or "").strip()
+                if len(value) >= 4:
+                    memory_terms.append(value)
         dataset_dir = capture_root / "augmented"
         prebuilt = str(train_job.get("augmented_dataset") or "").strip()
         if prebuilt:
@@ -617,6 +627,74 @@ class Pipeline:
         self._emit_progress("restart", 0.91, "starting Strata in normal mode after v3 training")
         strata.start_normal(wait=True)
         self._raise_if_cancelled("cancelled after Strata restart")
+
+        best_epoch_selection: dict[str, Any] | None = None
+        if settings.best_epoch_selection:
+            from .e2e_train import select_best_epoch_candidate
+
+            self._emit_progress("select", 0.915, "blind-evaluating per-epoch checkpoints for Best-Epoch Selection")
+            candidates: list[dict[str, Any]] = []
+            start_ep = max(1, int(settings.best_epoch_start))
+            held_limit = int(settings.best_epoch_heldout_limit)
+            gen_limit = int(settings.best_epoch_generic_limit)
+            eval_held = heldout_rows[:held_limit] if held_limit > 0 else heldout_rows
+            eval_generic = generic_rows[:gen_limit] if gen_limit > 0 else generic_rows
+            ep_paths: list[tuple[int, Path]] = []
+            for ep in range(start_ep, int(outcome.epochs_run) + 1):
+                ep_path = checkpoint_path.with_name(
+                    f"{checkpoint_path.stem}_ep{ep}{checkpoint_path.suffix}"
+                )
+                if ep_path.is_file():
+                    ep_paths.append((ep, ep_path))
+            for ep, ep_path in ep_paths:
+                if self.cancel.is_cancelled():
+                    raise CancelledError("cancelled during best-epoch selection")
+                reloaded_ep, reload_ep_error = self._reload_weights(ep_path)
+                if not reloaded_ep:
+                    candidates.append({
+                        "epoch": ep, "path": str(ep_path.resolve()), "ok": False,
+                        "error": str(reload_ep_error or "reload failed"),
+                        "heldout_accuracy": 0.0, "generic_accuracy": 0.0, "contaminated": True,
+                    })
+                    continue
+                try:
+                    ev = post_train_eval_http(
+                        chat_fn, eval_held, eval_generic, threshold=0.80,
+                        max_tokens=128, memory_terms=memory_terms[:16],
+                    )
+                    candidates.append({
+                        "epoch": ep, "path": str(ep_path.resolve()), "ok": True,
+                        "heldout_accuracy": float(ev.get("heldout_accuracy", 0.0)),
+                        "generic_accuracy": float(ev.get("generic_accuracy", 1.0)),
+                        "contaminated": bool(ev.get("contaminated")),
+                        "passed": bool(ev.get("passed")),
+                        "heldout_total": int(ev.get("heldout_total", 0)),
+                        "generic_total": int(ev.get("generic_total", 0)),
+                    })
+                except Exception as exc:
+                    candidates.append({
+                        "epoch": ep, "path": str(ep_path.resolve()), "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "heldout_accuracy": 0.0, "generic_accuracy": 0.0, "contaminated": True,
+                    })
+            best = select_best_epoch_candidate(candidates)
+            if best is not None:
+                import shutil
+                tmp_copy = output_path.with_suffix(output_path.suffix + ".best.tmp")
+                shutil.copy2(str(best["path"]), tmp_copy)
+                os.replace(tmp_copy, output_path)
+            best_epoch_selection = {
+                "enabled": True,
+                "start_epoch": start_ep,
+                "evaluated_epochs": [c["epoch"] for c in candidates],
+                "candidates": candidates,
+                "best_epoch": int(best["epoch"]) if best is not None else None,
+                "selected": best is not None,
+                "selected_path": str(best["path"]) if best is not None else None,
+                "heldout_limit": held_limit,
+                "generic_limit": gen_limit,
+            }
+
         self._emit_progress("reload", 0.92, f"reloading v3 weights from {output_path}")
         reloaded, reload_error = self._reload_weights(output_path)
         if not reloaded:
@@ -627,12 +705,6 @@ class Pipeline:
                 f"v3 memory reload failed after training: {reload_error}"
             )
 
-        memory_terms: list[str] = []
-        for memory in memories:
-            for key in ("summary", "detail", "category"):
-                value = str(memory.get(key) or "").strip()
-                if len(value) >= 4:
-                    memory_terms.append(value)
         self._emit_progress("eval", 0.95, "running blind held-out evaluation via Strata")
         threshold = 0.80
         post_eval = post_train_eval_http(
@@ -686,6 +758,10 @@ class Pipeline:
             fields["warning"] = warning
         if reload_error:
             fields["reload_error"] = reload_error
+        if best_epoch_selection is not None:
+            fields["best_epoch_selection"] = best_epoch_selection
+            if best_epoch_selection.get("best_epoch") is not None:
+                metrics["best_epoch"] = int(best_epoch_selection["best_epoch"])
         return fields
 
     def _run_train_phase(self) -> dict[str, Any]:

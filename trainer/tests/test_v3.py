@@ -16,6 +16,7 @@ from moemem_trainer.e2e_train import (
     E2ETrainSettings, E2ETrainer, prepare_training_samples, tokenize_sample,
     evaluate_heldout, judge_answer, normalize_text, build_chat_prompt_ids,
     post_train_eval_http, make_memory_messages, extract_answer_topk,
+    select_best_epoch_candidate,
 )
 from moemem_trainer.model import MemoryExpertConfig
 from moemem_trainer.weights import load_memory_file, parse_layers
@@ -126,7 +127,7 @@ def test_augment_fallback_dataset_heldout_and_generic(tmp_path):
     for r in ds['attribution']:
         for bad in augment.ATTRIBUTION_FORBIDDEN_TERMS:
             assert bad not in r['answer'], f'forbidden tech term {bad!r} in attribution answer {r["answer"]!r}'
-    assert len(ds['train']) == len(ds['train_memory']) + len(ds['attribution']) + len(ds['generic'])
+    assert len(ds['train']) == len(ds['train_memory']) + len(ds['attribution']) + len(ds['pushback']) + len(ds['generic'])
     assert len(ds['generic']) == 5
     assert all(r['kind'] == 'generic' and r['memory'] is None for r in ds['generic'])
     teacher_calls = [m for m, o in calls if len(m) >= 2 and m[0]['role'] == 'system' and '[MoEMem 长期记忆]' in m[0]['content']]
@@ -139,6 +140,39 @@ def test_augment_fallback_dataset_heldout_and_generic(tmp_path):
     paths = augment.save_augmented_dataset(out, ds)
     assert all(Path(p).exists() for p in paths.values())
     assert len(augment.read_jsonl(paths['heldout_val'])) == len(ds['heldout'])
+
+
+def test_augment_subject_guard_and_pushback_samples():
+    prompt = augment.build_memory_prompt(MEMORY)
+    assert '[MoEMem 长期记忆]' in prompt
+    assert '用户' in prompt and '主语' in prompt
+    assert '我的猫' in prompt and '我外婆' in prompt
+    assert '坚持' in prompt and '认错' in prompt
+
+    samples = augment.build_pushback_samples(count=6, seed=3)
+    assert len(samples) == 6
+    for row in samples:
+        assert row['kind'] == 'memory' and row['split'] == 'train'
+        assert row['style'] == 'pushback'
+        assert row['memory_id'] == augment.PUSHBACK_MEMORY_ID
+        assert row['memory'] and row['memory']['pinned'] is True
+        assert row['sample_weight'] == 1.5
+        # Pushback answers must politely hold the stored memory instead of
+        # agreeing with the user's wrong claim.
+        assert any(k in row['answer'] for k in ('没说错', '没记错', '没记混', '没跟别人搞混', '没瞎说', '记岔', '记的清', '记得清', '确实是', '明明'))
+        assert '对不起' not in row['answer'] and '抱歉' not in row['answer']
+        for bad in augment.ATTRIBUTION_FORBIDDEN_TERMS:
+            assert bad not in row['answer']
+
+    def chat_fn(messages, **options):
+        return '答案'
+
+    memories = [dict(MEMORY)]
+    ds = augment.build_augmented_dataset(chat_fn, memories, queries_per_memory=6,
+                                         generic_count=2, pushback_count=4, seed=9)
+    assert len(ds['pushback']) == 4
+    assert len(ds['train']) == len(ds['train_memory']) + len(ds['attribution']) + len(ds['pushback']) + len(ds['generic'])
+    assert ds['settings']['pushback_count'] == 4
 
 
 def test_augment_http_options_and_teacher_thinking_strip():
@@ -369,6 +403,22 @@ def test_e2e_settings_from_job_and_effective_epochs():
     assert s.effective_epochs() == 6
     d = s.to_dict()
     assert d['grad_accum'] == 8 and d['temperature'] == 2.0
+
+
+def test_select_best_epoch_candidate_uses_blind_accuracy_and_rejects_leaks():
+    candidates = [
+        {'epoch': 3, 'path': 'ep3', 'ok': True, 'heldout_accuracy': 0.62, 'generic_accuracy': 0.95, 'contaminated': False},
+        {'epoch': 4, 'path': 'ep4', 'ok': True, 'heldout_accuracy': 0.81, 'generic_accuracy': 0.92, 'contaminated': False},
+        {'epoch': 5, 'path': 'ep5', 'ok': True, 'heldout_accuracy': 0.95, 'generic_accuracy': 0.99, 'contaminated': True},
+        {'epoch': 6, 'path': 'ep6', 'ok': False, 'error': 'reload failed', 'heldout_accuracy': 0.99, 'contaminated': False},
+        {'epoch': 7, 'path': 'ep7', 'ok': True, 'heldout_accuracy': 0.81, 'generic_accuracy': 0.93, 'contaminated': False},
+    ]
+    best = select_best_epoch_candidate(candidates)
+    assert best is not None and best['epoch'] == 7 and best['path'] == 'ep7'
+    assert select_best_epoch_candidate(candidates, require_uncontaminated=False)['epoch'] == 5
+    assert select_best_epoch_candidate([candidates[2], candidates[3]]) is None
+    s = E2ETrainSettings.from_job({'best_epoch_selection': True, 'best_epoch_start': 3})
+    assert s.best_epoch_selection is True and s.best_epoch_start == 3
 
 
 def test_tokenize_and_prepare_teacher_has_memory_student_bare():

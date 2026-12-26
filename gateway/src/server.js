@@ -1,5 +1,5 @@
 /**
- * Standalone MoEMem v4.0 Gateway HTTP Server (127.0.0.1:8082).
+ * Standalone MoEMem v4.0 Gateway HTTP Server (127.0.0.1:8083).
  * Routes:
  *   - `/v1/*`          -> OpenAI-compatible transparent proxy to Strata
  *   - `/api/moemem/*`  -> Management & dashboard API (same-origin + optional Bearer token)
@@ -63,7 +63,7 @@ function serveStatic(res, pathname) {
 
 export function createGatewayServer(options = {}) {
   const host = options.host || process.env.MOEMEM_GATEWAY_HOST || '127.0.0.1';
-  const port = options.port !== undefined ? Number(options.port) : Number(process.env.MOEMEM_GATEWAY_PORT || 8082);
+  const port = options.port !== undefined ? Number(options.port) : Number(process.env.MOEMEM_GATEWAY_PORT || 8083);
   const upstream = options.upstream || process.env.MOEMEM_UPSTREAM || 'http://127.0.0.1:8081';
   const authToken = options.authToken !== undefined ? String(options.authToken) : String(process.env.MOEMEM_GATEWAY_TOKEN || '');
   const logger = options.logger || console;

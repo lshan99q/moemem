@@ -2,7 +2,7 @@
  * Pure request-control builders for dsh-moemem-toggle (zero I/O, zero SQLite).
  */
 
-export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:8082';
+export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:8083';
 export const TOGGLE_RECALL_MODES = Object.freeze(['gateway', 'weight_only', 'hybrid', 'context_fallback', 'off']);
 
 export function defaultToggleState() {

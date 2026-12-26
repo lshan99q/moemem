@@ -36,7 +36,7 @@ if (cli.help) {
     '',
     'Options:',
     '  --host <addr>       Bind host (default: 127.0.0.1)',
-    '  --port <num>        Bind port (default: 8082)',
+    '  --port <num>        Bind port (default: 8083)',
     '  --upstream <url>    Upstream Strata OpenAI base URL (default: http://127.0.0.1:8081)',
     '  --data-dir <dir>    State directory (default: ~/.local/share/moemem)',
     '  --repo-dir <dir>    MoEMem repository root (default: auto-detected)',

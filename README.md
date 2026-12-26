@@ -15,6 +15,46 @@ v2 升级规格与验收记录见 [`docs/V2_UPGRADE_SPEC.md`](docs/V2_UPGRADE_SP
 
 v3 端到端词表级自蒸馏规格见 [`docs/V3_E2E_WEIGHT_SPEC.md`](docs/V3_E2E_WEIGHT_SPEC.md)。
 
+v4 独立网关 + Web 面板 + 超薄开关插件规格见
+[`docs/V4_GATEWAY_REFACTOR_SPEC.md`](docs/V4_GATEWAY_REFACTOR_SPEC.md)。
+
+## v4 独立代理网关（默认端口 8083）
+
+```bash
+# 启动网关（默认仅监听 127.0.0.1；--port 默认 8083，可用 8083 对齐本机生产）
+node gateway/bin/moemem-gateway.js --host 127.0.0.1 --port 8083 --upstream http://127.0.0.1:8081
+# 浏览器打开管理面板 http://127.0.0.1:8083/ui
+```
+
+- 网关透明反代 `/v1/*` 到上游 Strata 8081，SSE 边收边转；`body.moemem.*` /
+  `X-MoEMem-*` 控制字段在转发前剥离。
+- 数据兼容旧 `~/.local/share/moemem/moemem.db`；第一次启动自动接管为 `default` 专家，
+  多专家配置保存在 `~/.local/share/moemem/experts.json`。
+- 超薄 DSH 开关插件在 `plugins/dsh-moemem-toggle/`，旧 `plugin/` 保留作回滚参考。
+
+### 白模（bootstrap prior）生成命令
+
+白模 `memory_v0_bootstrap.safetensors` 约 33MB，不入库（`*.safetensors` 已 gitignore）；
+首次启动时网关会优先加载它，也可以从预置 `gateway/assets/memory_v0_bootstrap.safetensors`
+复制，或用以下命令在停掉 8081 后重新生成：
+
+```bash
+cd /home/lshan/moemem/trainer
+/home/lshan/.venv-moemem-v100/bin/python -m moemem_trainer.pipeline \
+  --job /path/to/bootstrap-job.json
+# bootstrap-job.json 关键字段:
+#   mode: "bootstrap"
+#   engine: {memory_rank: 256, memory_layers: "20-35", base_model: "/data3/moemem-hf-base-4bit"}
+#   settings: {epochs: 8, trainer: "e2e-v3"}
+#   bootstrap: {prior_path: "trainer/data/bootstrap_prior.jsonl",
+#               output: "~/.local/share/moemem/memory_v0_bootstrap.safetensors"}
+cp ~/.local/share/moemem/memory_v0_bootstrap.safetensors \
+   /home/lshan/moemem/gateway/assets/memory_v0_bootstrap.safetensors
+```
+
+训练完记得用 `--memory-expert /data3/moemem-v3-work/memory_v3_ckpt.safetensors` 恢复生产权重，
+或调用 `POST /api/moemem/experts/default/activate`。
+
 ## v3 模块（端到端反向传播权重内化）
 
 - **数据增强**（`trainer/moemem_trainer/augment.py`）：每条记忆合成 24 条（20–30）覆盖

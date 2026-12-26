@@ -35,9 +35,11 @@ test('shared helpers: buildMoememControl, headers, body injection and URL matchi
   assert.equal('moemem' in origBody, false);
   assert.deepEqual(injected.moemem, { use_memory: false, record: false, session_id: 'sess-3' });
 
-  assert.equal(isGatewayChatRequest('http://127.0.0.1:8082/v1/chat/completions', 'http://127.0.0.1:8082'), true);
-  assert.equal(isGatewayChatRequest('http://127.0.0.1:8082/v1/models', 'http://127.0.0.1:8082'), false);
-  assert.equal(isGatewayChatRequest('https://api.openai.com/v1/chat/completions', 'http://127.0.0.1:8082'), false);
+  assert.equal(isGatewayChatRequest('http://127.0.0.1:8083/v1/chat/completions', 'http://127.0.0.1:8083'), true);
+  assert.equal(isGatewayChatRequest('http://127.0.0.1:8083/v1/chat/completions'), true);
+  assert.equal(isGatewayChatRequest('http://127.0.0.1:8082/v1/chat/completions', 'http://127.0.0.1:8083'), false);
+  assert.equal(isGatewayChatRequest('http://127.0.0.1:8083/v1/models', 'http://127.0.0.1:8083'), false);
+  assert.equal(isGatewayChatRequest('https://api.openai.com/v1/chat/completions', 'http://127.0.0.1:8083'), false);
 });
 
 test('createGatewayFetchWrapper injects body.moemem and headers only on gateway chat requests', async () => {
@@ -48,9 +50,9 @@ test('createGatewayFetchWrapper injects body.moemem and headers only on gateway 
     calls.push({ input, init });
     return { ok: true };
   };
-  const wrapped = createGatewayFetchWrapper(fakeFetch, store, { gatewayUrl: 'http://127.0.0.1:8082' });
+  const wrapped = createGatewayFetchWrapper(fakeFetch, store, { gatewayUrl: 'http://127.0.0.1:8083' });
 
-  await wrapped('http://127.0.0.1:8082/v1/chat/completions', {
+  await wrapped('http://127.0.0.1:8083/v1/chat/completions', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'qwen4', messages: [{ role: 'user', content: 'test' }] }),
@@ -69,7 +71,7 @@ test('dsh-moemem-toggle plugin has zero SQLite/scheduler and cleans up fetch hoo
   const srcFiles = ['src/index.js', 'src/shared.js', 'src/client.js'].map((f) => fs.readFileSync(path.join(PLUGIN_DIR, f), 'utf8')).join('\n');
   assert.equal(srcFiles.includes('node:sqlite'), false);
   assert.equal(srcFiles.includes('DatabaseSync'), false);
-  assert.match(srcFiles, /http:\/\/127\.0\.0\.1:8082\/ui/);
+  assert.match(srcFiles, /http:\/\/127\.0\.0\.1:8083\/ui/);
 
   const cleanups = [];
   const origFetch = globalThis.fetch;
@@ -79,7 +81,7 @@ test('dsh-moemem-toggle plugin has zero SQLite/scheduler and cleans up fetch hoo
     effect(fn) { cleanups.push(fn()); },
     webServer: { register() { return () => {}; } },
   };
-  plugin.apply(fakeCtx, { gatewayUrl: 'http://127.0.0.1:8082' });
+  plugin.apply(fakeCtx, { gatewayUrl: 'http://127.0.0.1:8083' });
   assert.notEqual(globalThis.fetch, origFetch);
   for (const fn of cleanups) { if (typeof fn === 'function') fn(); }
   assert.equal(globalThis.fetch, origFetch);

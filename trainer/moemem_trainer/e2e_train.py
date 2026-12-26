@@ -68,6 +68,10 @@ class E2ETrainSettings:
     release_early_layers_after_cache: bool = False
     eval_every_epochs: int = 1
     save_all_epochs: bool = False
+    best_epoch_selection: bool = False
+    best_epoch_start: int = 3
+    best_epoch_heldout_limit: int = 24
+    best_epoch_generic_limit: int = 12
 
     @classmethod
     def from_job(cls, settings: Mapping[str, Any] | None = None, *, engine: Mapping[str, Any] | None = None, train: Mapping[str, Any] | None = None) -> "E2ETrainSettings":
@@ -93,6 +97,10 @@ class E2ETrainSettings:
             kwargs["version"] = str(tr["version"])
         if s.get("resume") is None and tr.get("resume") is not None:
             kwargs["resume"] = bool(tr["resume"])
+        if s.get("best_epoch_selection") is not None:
+            kwargs["best_epoch_selection"] = bool(s["best_epoch_selection"])
+        if s.get("best_epoch_start") is not None:
+            kwargs["best_epoch_start"] = max(1, int(s["best_epoch_start"]))
         return cls(**kwargs)
 
     def to_dict(self) -> dict[str, Any]:
@@ -943,6 +951,40 @@ def post_train_eval_http(
         "generic_ok": generic_ok, "contaminated": contaminated,
         "details": details, "generic_details": g_details,
     }
+
+
+def select_best_epoch_candidate(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    require_uncontaminated: bool = True,
+) -> dict[str, Any] | None:
+    """Pick the epoch with the highest blind held-out accuracy.
+
+    Candidates are evaluation records produced after reloading each epoch
+    checkpoint into Strata. Ambiguous/contaminated or failed candidates are
+    rejected. Ties prefer higher generic accuracy, then the earliest epoch so
+    early stopping does not keep a heavier, later checkpoint unnecessarily.
+    """
+    valid: list[dict[str, Any]] = []
+    for raw in candidates:
+        item = dict(raw) if isinstance(raw, Mapping) else {}
+        if not item or item.get("error"):
+            continue
+        if item.get("ok") is False:
+            continue
+        if require_uncontaminated and bool(item.get("contaminated")):
+            continue
+        valid.append(item)
+    if not valid:
+        return None
+    return max(
+        valid,
+        key=lambda item: (
+            float(item.get("heldout_accuracy") or 0.0),
+            float(item.get("generic_accuracy") or 0.0),
+            -int(item.get("epoch") or 0),
+        ),
+    )
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
