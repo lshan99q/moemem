@@ -103,6 +103,8 @@ const state = {
 };
 let toastTimer = null;
 let morph = null;
+let lastAnimatedRoute = null;
+let lastRefreshSig = '';
 const lastIcon = {};
 import('/ui/vendor/morphicons/dom.js').then((m) => { morph = m; }).catch(() => { morph = null; });
 
@@ -183,7 +185,11 @@ function currentTheme() { return document.documentElement.getAttribute('data-the
 function showToast(message, isError = false) {
   state.toast = { message, isError };
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { state.toast = null; render(); }, 4200);
+  toastTimer = setTimeout(() => {
+    state.toast = null;
+    const el = document.querySelector('.mm-toast');
+    if (el) el.remove();
+  }, 4200);
   render();
 }
 async function api(method, endpoint, body) {
@@ -238,12 +244,18 @@ async function refreshAll(options) {
     state.events = Array.isArray(results[5].items) ? results[5].items : [];
     state.error = null;
     syncDrafts();
+    const sig = JSON.stringify(results);
+    if (silent && sig === lastRefreshSig && !options.force) {
+      state.loading = false;
+      return;
+    }
+    lastRefreshSig = sig;
   } catch (err) {
     state.error = err.message || String(err);
   } finally {
     state.loading = false;
-    render();
   }
+  render();
 }
 async function runAction(key, fn, okMsg, options) {
   const resetDrafts = options && options.resetDrafts;
@@ -616,7 +628,10 @@ function render() {
   const body = { dashboard: pageDashboard, experts: pageExperts, ledger: pageLedger, settings: pageSettings }[page]();
   const errorBanner = state.error ? '<div class="mm-banner err"><span>错误：' + esc(state.error) + '</span><button class="mm-btn mm-btn-sm" data-act="retry">重试</button></div>' : '';
   const warn = state.status && state.status.warning ? '<div class="mm-banner warn"><span>警告：' + esc(state.status.warning) + '</span></div>' : '';
-  root.innerHTML = '<div class="mm-shell">' + sidebarHtml(page) + '<main class="mm-main">' + errorBanner + warn + body + '</main></div>' +
+  const animatePage = page !== lastAnimatedRoute;
+  lastAnimatedRoute = page;
+  const pageHtml = animatePage ? body.replace('<div class="mm-page">', '<div class="mm-page mm-page-enter">') : body;
+  root.innerHTML = '<div class="mm-shell">' + sidebarHtml(page) + '<main class="mm-main">' + errorBanner + warn + pageHtml + '</main></div>' +
     createExpertModal() + modalHtml() + (state.toast ? '<div class="mm-toast ' + (state.toast.isError ? 'err' : '') + '" role="status">' + esc(state.toast.message) + '</div>' : '');
   if (focusId) {
     const el = document.getElementById(focusId);

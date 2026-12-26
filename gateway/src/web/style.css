@@ -169,7 +169,8 @@ button { cursor: pointer; }
 .mm-theme-btn svg { width: 15px; height: 15px; }
 
 .mm-main { margin-left: 244px; flex: 1; min-width: 0; padding: 30px 40px 88px; }
-.mm-page { max-width: 1140px; margin: 0 auto; animation: mm-page-in .28s var(--ease); }
+.mm-page { max-width: 1140px; margin: 0 auto; }
+.mm-page-enter { animation: mm-page-in .28s var(--ease); }
 @keyframes mm-page-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
 @media (max-width: 860px) {
