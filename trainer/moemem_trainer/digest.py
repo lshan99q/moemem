@@ -413,17 +413,20 @@ def build_digest_messages(
 1. 稳定身份、人际关系、长期偏好与习惯具有最高优先级，应保留并更新。
 2. 长期项目、持续进行的学习或工作背景按正常优先级保留。
 3. 临时闲聊、一次性寒暄、与用户无关的噪音应丢弃，不要为其创建记忆。
-4. 精确数字、时间戳、原文引用不要写入 summary（摘要），应放入 detail 作为外部备注，并把 sensitive 设为 true。
-5. 五种动作：
+4. 单向事实信任原则（只信 user，不信 assistant 猜错）：只允许采信 user 角色亲口陈述或明确确认的事实；严禁将 assistant 回忆出错、猜测、幻觉或编造的内容（如猜错的名字、不存在的目录路径、未获用户确认的细节）写入 summary/detail/queries/entities 或覆盖已有记忆。即使 user 说“不对/不完全对”，只要 user 未给出明确的新事实，就保持原记忆不变，绝不把 assistant 的错误答案或“需确认/待核实”写进台账。
+5. 正向事实原则（禁止复述干扰词与元注释）：记录或更新用户纠正后的记忆时，只保留纯净的正向正确事实，严禁在 summary/detail/queries/entities 中复述助手曾经说错的错误名字、错误称呼或错误内容（例如不要写“不是老陈”“而非老陈”“曾误记为花卷”），也禁止写入“需核实”“存在合并痕迹”“助手在某对话中提到”等元注释。
+6. 过滤元测试与排障对话：纯粹“考你记不记得 / 追问记忆从哪来 / 测试记忆检索或加载一致性 / 排查记忆或引擎 Bug 指令”等元对话，不得新建长期记忆条目（不要创建“测试了记忆检索能力”这类条目）；若对话顺带印证了已有真实记忆，最多对该已有记忆发 reinforce 或直接忽略。
+7. 精确数字、时间戳、原文引用不要写入 summary（摘要），应放入 detail 作为外部备注，并把 sensitive 设为 true。
+8. 五种动作：
    - add：新信息使用 action="add"，id 为 null。必须给出 importance（1..5 的整数：1=琐事，3=常规长期，5=核心身份/重大事实）、entities（关联实体标签数组）以及 3~5 条不同视角的用户可能提问（queries）。
-   - update：与已有记忆相关但有演变时使用 action="update" 并给出已有记忆 id；summary/detail 必须保留时间线脉络（例如“以前 A → 现在 B”），不要只写新状态。
+   - update：与已有记忆相关但有真实演变时使用 action="update" 并给出已有记忆 id；仅对用户真实状态随时间演变保留时间线脉络（例如“以前 A → 现在 B”），不要用于记录助手答错后再纠正。
    - reinforce：新对话再次印证已有记忆、正文不变时使用 action="reinforce"，只回传已有记忆 id（无需 summary/detail），用于强化该记忆。
    - consolidate：多条零碎旧记忆属于同一主题时使用 action="consolidate"，给出 source_ids（被合并的已有记忆 id 数组），summary/detail 写成抽象合并后的高层长期认知，不要堆积流水账；同样给出 importance、entities 与 3~5 条 queries。
    - discard：已有记忆明确失效、错误或被否定时使用 action="discard" 并给出其 id。
-6. add/update/consolidate 均给出 3~5 条不同视角的 queries，用于后续训练检索。
-7. category 必须是以下四个值之一：人物与关系、偏好与习惯、长期背景与项目、待消化队列。
-8. 若信息导致身份、关系或长期偏好的根本改变，将 major_change 设为 true。
-9. 只输出一个 JSON 对象，不要输出任何解释文字或 Markdown 代码块。格式如下：
+9. add/update/consolidate 均给出 3~5 条不同视角的 queries，用于后续训练检索。
+10. category 必须是以下四个值之一：人物与关系、偏好与习惯、长期背景与项目、待消化队列。
+11. 若信息导致身份、关系或长期偏好的根本改变，将 major_change 设为 true。
+12. 只输出一个 JSON 对象，不要输出任何解释文字或 Markdown 代码块。格式如下：
 {schema_example}
 
 已有记忆（JSON 数组，可能为空）：

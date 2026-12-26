@@ -494,6 +494,8 @@ class Pipeline:
                 device_map=settings.device_map,
                 load_in_4bit=bool(settings.load_in_4bit),
                 gate_b_init=float(settings.gate_b_init),
+                quant_cache_dir=settings.quant_cache_dir or None,
+                gradient_checkpointing=bool(settings.gradient_checkpointing),
             )
             self._raise_if_cancelled("cancelled after loading base model")
 

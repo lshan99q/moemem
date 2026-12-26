@@ -167,6 +167,62 @@ class QuantizedQwen4Experts(nn.Module):
         self.down_weights.append(q_dn.detach().contiguous())
         self.down_states.append(st_dn)
 
+    def export_layer_tensors(self) -> dict[str, torch.Tensor]:
+        """Serialize all per-expert NF4 weights and QuantState dicts into flat CPU tensors."""
+        tensors: dict[str, torch.Tensor] = {}
+        for e in range(len(self.gate_up_weights)):
+            tensors[f"e{e}.gu.w"] = self.gate_up_weights[e].detach().cpu().contiguous()
+            for k, v in self.gate_up_states[e].as_dict(packed=True).items():
+                tensors[f"e{e}.gu.{k}"] = v.detach().cpu().contiguous()
+            tensors[f"e{e}.dn.w"] = self.down_weights[e].detach().cpu().contiguous()
+            for k, v in self.down_states[e].as_dict(packed=True).items():
+                tensors[f"e{e}.dn.{k}"] = v.detach().cpu().contiguous()
+        return tensors
+
+    @classmethod
+    def from_layer_tensors(
+        cls,
+        tensors: dict[str, torch.Tensor],
+        *,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        device: torch.device | str,
+        act_fn: Any = None,
+    ) -> "QuantizedQwen4Experts":
+        import bitsandbytes as bnb
+
+        dev = torch.device(device)
+        mod = cls(num_experts, hidden_size, intermediate_size, act_fn=act_fn)
+        gu_states: list[dict[str, torch.Tensor]] = [{} for _ in range(num_experts)]
+        dn_states: list[dict[str, torch.Tensor]] = [{} for _ in range(num_experts)]
+        gu_w: list[torch.Tensor | None] = [None] * num_experts
+        dn_w: list[torch.Tensor | None] = [None] * num_experts
+        for key, val in tensors.items():
+            parts = key.split(".", 2)
+            if len(parts) != 3 or not parts[0].startswith("e"):
+                continue
+            e = int(parts[0][1:])
+            kind, sub = parts[1], parts[2]
+            if kind == "gu":
+                if sub == "w":
+                    gu_w[e] = val.to(device=dev).contiguous()
+                else:
+                    gu_states[e][sub] = val
+            elif kind == "dn":
+                if sub == "w":
+                    dn_w[e] = val.to(device=dev).contiguous()
+                else:
+                    dn_states[e][sub] = val
+        for e in range(num_experts):
+            if gu_w[e] is None or dn_w[e] is None:
+                raise KeyError(f"incomplete quantized expert {e} in cache")
+            mod.gate_up_weights.append(gu_w[e])
+            mod.gate_up_states.append(bnb.functional.QuantState.from_dict(gu_states[e], device=dev))
+            mod.down_weights.append(dn_w[e])
+            mod.down_states.append(bnb.functional.QuantState.from_dict(dn_states[e], device=dev))
+        return mod
+
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
         import bitsandbytes as bnb
 
@@ -207,6 +263,28 @@ def _map_checkpoint_key(key: str) -> str | None:
     return None
 
 
+QUANT_CACHE_MANIFEST = "qwen4_4bit_manifest.json"
+QUANT_CACHE_FORMAT = "moemem-qwen4-nf4-v1"
+
+
+def is_qwen4_4bit_cache_dir(path: str | os.PathLike[str] | None) -> bool:
+    if not path:
+        return False
+    manifest = Path(path).expanduser() / QUANT_CACHE_MANIFEST
+    if not manifest.is_file():
+        return False
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return data.get("format") == QUANT_CACHE_FORMAT and bool(data.get("complete"))
+
+
+class _SkippedEarlyLayer(nn.Module):
+    def forward(self, *args, **kwargs):
+        raise RuntimeError("early frozen layer was skipped at load time; use forward_from_layer")
+
+
 def _assign_devices(num_layers: int, device_count: int, mode: str = "balanced") -> list[int]:
     if device_count <= 0:
         raise RuntimeError("no CUDA devices available for Qwen4 4-bit loading")
@@ -232,15 +310,316 @@ def _device_for_layer(name: str, layer_devices: list[int], embed_dev: int, last_
     return embed_dev
 
 
+def _atomic_save_safetensors(tensors: dict[str, torch.Tensor], out_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    save_file(tensors, str(tmp))
+    os.replace(tmp, out_path)
+
+
+def _copy_metadata_files(src_dir: Path, dst_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    skip_ext = {".safetensors", ".bin", ".pt", ".pth", ".gguf", ".bf16", ".tmp"}
+    for item in src_dir.iterdir():
+        if not item.is_file():
+            continue
+        if item.suffix.lower() in skip_ext or item.name.endswith(".safetensors.index.json"):
+            continue
+        shutil.copy2(item, dst_dir / item.name)
+
+
+def save_qwen4_4bit_cache(
+    model: nn.Module,
+    model_path: str,
+    out_dir: str | os.PathLike[str],
+    *,
+    ple_raw_path: str | None = None,
+    compute_dtype: torch.dtype = torch.float16,
+    verbose: bool = True,
+) -> str:
+    """Persist a quantized Qwen4 4-bit model to disk so future loads skip quantization."""
+    t0 = time.time()
+    src_dir = Path(model_path).expanduser().absolute()
+    dst_dir = Path(out_dir).expanduser().absolute()
+    _copy_metadata_files(src_dir, dst_dir)
+
+    non_expert: dict[str, torch.Tensor] = {}
+    for name, param in model.named_parameters():
+        if "ngram_embedding" in name or ".mlp.experts." in name:
+            continue
+        if param.device.type == "meta":
+            continue
+        non_expert[name] = param.detach().cpu().contiguous()
+    for name, buf in model.named_buffers():
+        if "ngram_embedding" in name or ".mlp.experts." in name or "rotary_emb." in name:
+            continue
+        if buf.device.type == "meta" or name in non_expert:
+            continue
+        non_expert[name] = buf.detach().cpu().contiguous()
+    non_expert_file = "non_expert.safetensors"
+    _atomic_save_safetensors(non_expert, dst_dir / non_expert_file)
+    if verbose:
+        _log(f"saved {len(non_expert)} non-expert tensors to {dst_dir / non_expert_file} ({time.time() - t0:.1f}s)")
+
+    decoder_layers = model.model.layers
+    num_layers = len(decoder_layers)
+    expert_files: list[str] = []
+    expert_meta: list[dict[str, int]] = []
+    for i, layer in enumerate(decoder_layers):
+        experts = getattr(getattr(layer, "mlp", None), "experts", None)
+        if not isinstance(experts, QuantizedQwen4Experts):
+            raise TypeError(f"layer {i} experts is {type(experts).__name__}, expected QuantizedQwen4Experts")
+        exported = experts.export_layer_tensors()
+        for k, t in exported.items():
+            if t.is_floating_point() and not torch.isfinite(t).all():
+                raise RuntimeError(f"corrupted non-finite quantized expert tensor layer {i} {k}")
+        fname = f"experts_layer_{i:02d}.safetensors"
+        _atomic_save_safetensors(exported, dst_dir / fname)
+        expert_files.append(fname)
+        expert_meta.append({
+            "num_experts": int(experts.num_experts),
+            "hidden_size": int(experts.hidden_size),
+            "intermediate_size": int(experts.intermediate_size),
+        })
+        if verbose and ((i + 1) % 10 == 0 or i + 1 == num_layers):
+            _log(f"saved quantized experts {i + 1}/{num_layers} ({time.time() - t0:.1f}s)")
+
+    manifest = {
+        "format": QUANT_CACHE_FORMAT,
+        "complete": True,
+        "source_model_path": str(src_dir),
+        "ple_raw_path": str(ple_raw_path or default_ple_raw_path(str(src_dir))),
+        "compute_dtype": str(compute_dtype).replace("torch.", ""),
+        "num_layers": num_layers,
+        "non_expert_file": non_expert_file,
+        "expert_files": expert_files,
+        "expert_meta": expert_meta,
+    }
+    manifest_path = dst_dir / QUANT_CACHE_MANIFEST
+    tmp = manifest_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, manifest_path)
+    if verbose:
+        _log(f"Qwen4 4-bit cache persisted at {dst_dir} in {time.time() - t0:.1f}s")
+    return str(dst_dir)
+
+
+def _attach_ple_to_layer(ple_layer: nn.Module, raw_path: str, *, verbose: bool = True) -> None:
+    ple_emb = ple_layer.ple.ple_embedding
+    ngram_emb = ple_emb.ngram_embedding
+    vocab_size, emb_dim = int(ngram_emb.num_embeddings), int(ngram_emb.embedding_dim)
+    size = os.path.getsize(raw_path)
+    expected = vocab_size * emb_dim * 2
+    if size != expected:
+        raise ValueError(f"PLE raw size {size} != expected {expected} ({vocab_size}x{emb_dim} bf16)")
+    ple_tensor = torch.from_file(raw_path, shared=True, size=vocab_size * emb_dim, dtype=torch.bfloat16).view(vocab_size, emb_dim)
+    ple_ram = os.environ.get("MOEMEM_PLE_RAM", "0").lower() in {"1", "true", "yes", "on"}
+    if ple_ram:
+        from .ple_cache import load_ple_to_ram
+        ple_tensor = load_ple_to_ram(raw_path, vocab_size, emb_dim, log_fn=_log if verbose else None)
+    if "weight" in ngram_emb._parameters:
+        del ngram_emb._parameters["weight"]
+    object.__setattr__(ngram_emb, "weight", ple_tensor)
+    ple_dtype = torch.float16
+    if not ple_ram:
+        try:
+            from .ple_cache import attach_ple_compact, default_ple_cache_enabled, default_ple_cache_paths
+            cache_ids, cache_table = default_ple_cache_paths(raw_path)
+            if default_ple_cache_enabled() and os.path.isfile(cache_ids) and os.path.isfile(cache_table):
+                ngram_emb = attach_ple_compact(ngram_emb, ple_tensor, cache_ids, cache_table)
+                ple_emb.ngram_embedding = ngram_emb
+                if verbose:
+                    _log(f"PLE compact cache attached: {cache_ids} + {cache_table} ({os.path.getsize(cache_table) / 1e6:.1f} MB)")
+        except Exception as exc:
+            if verbose:
+                _log(f"PLE compact cache unavailable ({exc}); using raw mmap only")
+
+    def _cast_ple_output(module, inputs, output):
+        if isinstance(output, torch.Tensor):
+            if output.dtype != ple_dtype:
+                return output.to(dtype=ple_dtype)
+        return output
+
+    ngram_emb.register_forward_hook(_cast_ple_output)
+    if verbose:
+        kind = "RAM" if ple_ram else ("compact" if type(ngram_emb).__name__ == "CompactNgramEmbedding" else "mmap")
+        _log(f"PLE {kind} attached: {raw_path} ({size / 1e9:.2f} GB, {vocab_size}x{emb_dim})")
+
+
+def load_qwen4_4bit_cache(
+    cache_dir: str | os.PathLike[str],
+    *,
+    ple_raw_path: str | None = None,
+    device_map: str | dict[str, Any] = "balanced",
+    compute_dtype: torch.dtype = torch.float16,
+    skip_early_layers: int = 0,
+    verbose: bool = True,
+):
+    """Load a persisted Qwen4 4-bit cache directly onto GPUs without re-quantizing."""
+    from accelerate import dispatch_model, init_empty_weights
+    from accelerate.utils import set_module_tensor_to_device
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    t_start = time.time()
+    cdir = Path(cache_dir).expanduser().absolute()
+    manifest = json.loads((cdir / QUANT_CACHE_MANIFEST).read_text(encoding="utf-8"))
+    if manifest.get("format") != QUANT_CACHE_FORMAT or not manifest.get("complete"):
+        raise ValueError(f"invalid Qwen4 4-bit cache manifest at {cdir}")
+    tokenizer = AutoTokenizer.from_pretrained(str(cdir), local_files_only=True, trust_remote_code=True)
+    from .chat_template import ensure_chat_template
+    ensure_chat_template(tokenizer, str(cdir))
+    cfg = AutoConfig.from_pretrained(str(cdir), local_files_only=True, trust_remote_code=True)
+    with init_empty_weights(include_buffers=False):
+        model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=True)
+    decoder_layers = model.model.layers
+    num_layers = len(decoder_layers)
+    skip = max(0, min(int(skip_early_layers or 0), num_layers))
+
+    if isinstance(device_map, str):
+        n_gpu = torch.cuda.device_count()
+        if device_map.startswith("cuda:"):
+            dev_idx = int(device_map.split(":", 1)[1])
+            if dev_idx < 0 or dev_idx >= n_gpu:
+                raise ValueError(f"invalid device_map {device_map!r} for {n_gpu} CUDA devices")
+            layer_devices = [dev_idx] * num_layers
+        elif skip > 0:
+            active = _assign_devices(num_layers - skip, n_gpu)
+            layer_devices = [active[0]] * skip + active
+        else:
+            layer_devices = _assign_devices(num_layers, n_gpu)
+    elif isinstance(device_map, dict):
+        layer_devices = []
+        for i in range(num_layers):
+            val = device_map.get(f"model.layers.{i}", device_map.get("model.layers", 0))
+            if isinstance(val, str):
+                val = int(val.replace("cuda:", "")) if val.startswith("cuda:") else int(val)
+            layer_devices.append(int(val))
+    else:
+        raise TypeError(f"unsupported device_map: {device_map!r}")
+    embed_dev = layer_devices[skip] if skip < num_layers else layer_devices[0]
+    last_dev = layer_devices[-1]
+    if verbose:
+        _log(f"loading 4-bit cache {cdir} (skip_early={skip}, active_devs={sorted(set(layer_devices[skip:]))})")
+
+    for i in range(skip):
+        decoder_layers[i] = _SkippedEarlyLayer()
+    if skip > 0 and hasattr(model.model, "embed_tokens"):
+        model.model.embed_tokens = nn.Identity()
+
+    non_expert_path = cdir / manifest["non_expert_file"]
+    loaded_ne = 0
+    with safe_open(str(non_expert_path), framework="pt", device="cpu") as fh:
+        for name in fh.keys():
+            m = re.match(r"model\.layers\.(\d+)\.", name)
+            if m and int(m.group(1)) < skip:
+                continue
+            if skip > 0 and name.startswith("model.embed_tokens"):
+                continue
+            dev = _device_for_layer(name, layer_devices, embed_dev, last_dev)
+            tensor = fh.get_tensor(name)
+            target_dtype = compute_dtype if tensor.is_floating_point() else tensor.dtype
+            set_module_tensor_to_device(model, name, torch.device(f"cuda:{dev}"), value=tensor, dtype=target_dtype)
+            loaded_ne += 1
+    if verbose:
+        _log(f"loaded {loaded_ne} non-expert tensors from cache ({time.time() - t_start:.1f}s)")
+
+    expert_files = manifest["expert_files"]
+    expert_meta = manifest["expert_meta"]
+    for i in range(skip, num_layers):
+        layer = decoder_layers[i]
+        old = layer.mlp.experts
+        act_fn = getattr(old, "act_fn", None)
+        act = act_fn if callable(act_fn) else F.silu
+        epath = cdir / expert_files[i]
+        emeta = expert_meta[i]
+        tensors: dict[str, torch.Tensor] = {}
+        with safe_open(str(epath), framework="pt", device="cpu") as fh:
+            for k in fh.keys():
+                tensors[k] = fh.get_tensor(k)
+        dev = torch.device(f"cuda:{layer_devices[i]}")
+        layer.mlp.experts = QuantizedQwen4Experts.from_layer_tensors(
+            tensors,
+            num_experts=emeta["num_experts"],
+            hidden_size=emeta["hidden_size"],
+            intermediate_size=emeta["intermediate_size"],
+            device=dev,
+            act_fn=act,
+        )
+        del old, tensors
+        if verbose and (((i - skip + 1) % 10 == 0) or i + 1 == num_layers):
+            _log(f"loaded quantized experts layer {i}/{num_layers - 1} onto {dev} ({time.time() - t_start:.1f}s)")
+
+    ple_layer = None
+    for i in range(skip, num_layers):
+        if getattr(decoder_layers[i], "ple", None) is not None:
+            ple_layer = decoder_layers[i]
+            break
+    if ple_layer is not None:
+        raw_path = ple_raw_path or manifest.get("ple_raw_path") or default_ple_raw_path(manifest.get("source_model_path", str(cdir)))
+        _attach_ple_to_layer(ple_layer, raw_path, verbose=verbose)
+    elif verbose:
+        _log(f"skipping PLE attachment (no PLE in active layers {skip}..{num_layers - 1})")
+
+    for name, buf in list(model.named_buffers()):
+        dev = _device_for_layer(name, layer_devices, embed_dev, last_dev)
+        if buf.device != torch.device(f"cuda:{dev}"):
+            buf.data = buf.data.to(f"cuda:{dev}")
+
+    meta_names = [n for n, p in model.named_parameters() if p.device.type == "meta"]
+    if meta_names:
+        raise RuntimeError(f"unloaded meta parameters remain after cache load: {meta_names[:8]}")
+
+    dm: dict[str, torch.device] = {
+        "model.rotary_emb": torch.device(f"cuda:{embed_dev}"),
+        "model.hyper_connection_mixer": torch.device(f"cuda:{last_dev}"),
+        "lm_head": torch.device(f"cuda:{last_dev}"),
+    }
+    if skip == 0:
+        dm["model.embed_tokens"] = torch.device(f"cuda:{embed_dev}")
+    for i in range(skip, num_layers):
+        dm[f"model.layers.{i}"] = torch.device(f"cuda:{layer_devices[i]}")
+    model = dispatch_model(model, device_map=dm, main_device=torch.device(f"cuda:{embed_dev}"), force_hooks=True)
+    try:
+        model.config.use_cache = False
+    except Exception:
+        pass
+    if verbose:
+        _log(f"Qwen4 4-bit cache load complete in {time.time() - t_start:.1f}s")
+    return model, tokenizer
+
+
 def load_qwen4_4bit_base(
     model_path: str,
     *,
     ple_raw_path: str | None = None,
     device_map: str | dict[str, Any] = "balanced",
     compute_dtype: torch.dtype = torch.float16,
+    cache_dir: str | None = None,
+    skip_early_layers: int = 0,
     verbose: bool = True,
 ):
     """Load official Qwen4 BF16 checkpoint with quantized experts + CPU PLE mmap."""
+    if is_qwen4_4bit_cache_dir(model_path):
+        return load_qwen4_4bit_cache(
+            model_path,
+            ple_raw_path=ple_raw_path,
+            device_map=device_map,
+            compute_dtype=compute_dtype,
+            skip_early_layers=skip_early_layers,
+            verbose=verbose,
+        )
+    if cache_dir and is_qwen4_4bit_cache_dir(cache_dir):
+        return load_qwen4_4bit_cache(
+            cache_dir,
+            ple_raw_path=ple_raw_path,
+            device_map=device_map,
+            compute_dtype=compute_dtype,
+            skip_early_layers=skip_early_layers,
+            verbose=verbose,
+        )
     from accelerate import dispatch_model, init_empty_weights
     from accelerate.utils import set_module_tensor_to_device
     from safetensors import safe_open
@@ -313,7 +692,8 @@ def load_qwen4_4bit_base(
         filename = weight_map[key]
         tensor = files[filename].get_tensor(key)
         dev = _device_for_layer(target, layer_devices, embed_dev, last_dev)
-        set_module_tensor_to_device(model, target, torch.device(f"cuda:{dev}"), value=tensor, dtype=compute_dtype)
+        target_dtype = compute_dtype if tensor.is_floating_point() else tensor.dtype
+        set_module_tensor_to_device(model, target, torch.device(f"cuda:{dev}"), value=tensor, dtype=target_dtype)
         loaded_non_expert += 1
         if verbose and loaded_non_expert % 100 == 0:
             _log(f"loaded {loaded_non_expert} non-expert tensors ({time.time() - t_start:.1f}s)")
@@ -439,4 +819,13 @@ def load_qwen4_4bit_base(
         pass
     if verbose:
         _log(f"Qwen4 4-bit load complete in {time.time() - t_start:.1f}s")
+    if cache_dir:
+        save_qwen4_4bit_cache(
+            model,
+            model_path,
+            cache_dir,
+            ple_raw_path=raw_path,
+            compute_dtype=compute_dtype,
+            verbose=verbose,
+        )
     return model, tokenizer

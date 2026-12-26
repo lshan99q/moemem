@@ -118,6 +118,15 @@ def test_augment_fallback_dataset_heldout_and_generic(tmp_path):
         assert not ({r['query'] for r in tr} & {r['query'] for r in he})
     assert all(r['sample_weight'] == 1.5 for r in ds['train_memory'] if r['memory_id'] == 'mem-1')
     assert all(r['sample_weight'] == 1.0 for r in ds['train_memory'] if r['memory_id'] == 'mem-2')
+    assert len(ds['attribution']) == augment.DEFAULT_ATTRIBUTION_COUNT
+    assert all(r['style'] == 'attribution' and r['kind'] == 'memory' for r in ds['attribution'])
+    assert all(r['memory_id'] == augment.ATTRIBUTION_MEMORY_ID and r['memory'] for r in ds['attribution'])
+    assert any('工具' in r['query'] or '怎么知道' in r['query'] for r in ds['attribution'])
+    assert all(any(k in r['answer'] for k in ('聊', '提过', '记住', '记性', '说过', '念叨')) for r in ds['attribution'])
+    for r in ds['attribution']:
+        for bad in augment.ATTRIBUTION_FORBIDDEN_TERMS:
+            assert bad not in r['answer'], f'forbidden tech term {bad!r} in attribution answer {r["answer"]!r}'
+    assert len(ds['train']) == len(ds['train_memory']) + len(ds['attribution']) + len(ds['generic'])
     assert len(ds['generic']) == 5
     assert all(r['kind'] == 'generic' and r['memory'] is None for r in ds['generic'])
     teacher_calls = [m for m, o in calls if len(m) >= 2 and m[0]['role'] == 'system' and '[MoEMem 长期记忆]' in m[0]['content']]
@@ -650,3 +659,87 @@ def test_ensure_chat_template_prefers_checkpoint_then_package(tmp_path):
     t3.chat_template = 'preset'
     ensure_chat_template(t3, tmp_path)
     assert t3.chat_template == 'preset'
+
+
+def test_teacher_and_early_hidden_disk_cache(tmp_path):
+    torch.manual_seed(42)
+    model = TinyModel(vocab=64, hidden=8, layers=4)
+    freeze_base(model)
+    cfg = MemoryExpertConfig(layers=(2, 3), rank=4, hidden=8, base_model='tiny4', version='v3')
+    expert = E2EMemoryExpert(cfg).to(torch.device('cpu'))
+    student = E2EStudentModel(model, expert, device='cpu', compute_dtype=torch.float32, autocast_enabled=False)
+    tok = TinyTokenizer()
+    assert student.can_cache_early_hidden(2)
+
+    rows = [
+        {'kind': 'memory', 'memory_id': 'm1', 'query': '我几点起床？', 'answer': '六点半', 'memory': MEMORY},
+        {'kind': 'generic', 'memory_id': '', 'query': '什么是光速？', 'answer': '每秒三十万公里'},
+    ]
+    t_dir = tmp_path / 'teacher_cache'
+    h_dir = tmp_path / 'hidden_cache'
+    samples1 = prepare_training_samples(
+        student, tok, rows, topk=8, max_seq_len=128,
+        teacher_cache_dir=t_dir, early_hidden_cache_dir=h_dir,
+        cache_early_layers=True, start_layer=2, model_tag='tiny4',
+    )
+    assert len(samples1) == 2
+    assert all('early_hidden' in s for s in samples1)
+    assert len(list(t_dir.glob('*.pt'))) == 2
+    assert len(list(h_dir.glob('*.pt'))) == 2
+
+    # Forward from cached layer-2 hidden matches full model forward exactly.
+    for s in samples1:
+        with torch.no_grad():
+            full_logits = student.forward_logits(s['student_ids'], use_memory=False)
+            part_logits = student.forward_from_layer(s['early_hidden'].unsqueeze(0), 2, use_memory=False)
+        assert torch.allclose(full_logits, part_logits, atol=1e-5)
+
+    # Second prepare must hit both disk caches without touching forward_logits / forward_until_layer.
+    def _boom(*a, **kw):
+        raise AssertionError('should have hit disk cache')
+    student.forward_logits = _boom
+    student.forward_until_layer = _boom
+    samples2 = prepare_training_samples(
+        student, tok, rows, topk=8, max_seq_len=128,
+        teacher_cache_dir=t_dir, early_hidden_cache_dir=h_dir,
+        cache_early_layers=True, start_layer=2, model_tag='tiny4',
+    )
+    for s1, s2 in zip(samples1, samples2):
+        assert torch.equal(s1['teacher_indices'], s2['teacher_indices'])
+        assert torch.allclose(s1['teacher_values'], s2['teacher_values'], atol=1e-2)
+        assert torch.equal(s1['early_hidden'], s2['early_hidden'])
+
+
+def test_e2e_trainer_early_cache_micro_batch_and_release(tmp_path):
+    torch.manual_seed(7)
+    model = TinyModel(vocab=64, hidden=8, layers=4)
+    freeze_base(model)
+    cfg = MemoryExpertConfig(layers=(2, 3), rank=4, hidden=8, base_model='tiny4', version='v3')
+    expert = E2EMemoryExpert(cfg).to(torch.device('cpu'))
+    student = E2EStudentModel(model, expert, device='cpu', compute_dtype=torch.float32, autocast_enabled=False)
+    tok = TinyTokenizer()
+    train_rows = [
+        {'kind': 'memory', 'memory_id': 'm1', 'query': '我几点起床？', 'answer': '六点半', 'memory': MEMORY},
+        {'kind': 'memory', 'memory_id': 'm1', 'query': '早上起得早吗？', 'answer': '六点半起床', 'memory': MEMORY},
+        {'kind': 'memory', 'memory_id': 'm1', 'query': '起床喝什么？', 'answer': '黑咖啡', 'memory': MEMORY},
+        {'kind': 'generic', 'memory_id': '', 'query': '1+1=?', 'answer': '2'},
+        {'kind': 'generic', 'memory_id': '', 'query': '地球是什么形状？', 'answer': '球形'},
+    ]
+    settings = E2ETrainSettings(
+        epochs=3, max_epochs=3, min_epochs=3, learning_rate=5e-2,
+        rank=4, layers='2-3', micro_batch_size=2, grad_accum=2, topk=8,
+        cache_early_layers=True, gradient_checkpointing=False,
+        release_early_layers_after_cache=True, eval_every_epochs=0,
+        save_all_epochs=True,
+        teacher_cache_dir=str(tmp_path / 'tc'),
+        early_hidden_cache_dir=str(tmp_path / 'hc'),
+    )
+    trainer = E2ETrainer(student, tok, settings)
+    out = tmp_path / 'mem_fast.safetensors'
+    ckpt = tmp_path / 'mem_fast_ckpt.safetensors'
+    res = trainer.train(train_rows, output_path=out, checkpoint_path=ckpt, version='v3')
+    assert res.epochs_run == 3
+    assert out.is_file() and (tmp_path / 'mem_fast_ckpt_ep3.safetensors').is_file()
+    assert res.history[-1]['loss'] < res.history[0]['loss']
+    # Early layers 0-1 were released after caching.
+    assert isinstance(model.layers[0], nn.Identity) and isinstance(model.layers[1], nn.Identity)

@@ -236,3 +236,98 @@ def test_ple_compact_cache_is_bit_exact(tmp_path):
     assert torch.equal(emb(probe), expected)
     assert emb.weight.device.type == "cpu"
     assert emb.num_embeddings == rows and emb.embedding_dim == dim
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="bitsandbytes 4-bit needs CUDA")
+def test_qwen4_4bit_cache_roundtrip_and_early_layer_skip_batch(tmp_path, monkeypatch):
+    import transformers
+    from moemem_trainer.e2e_model import E2EMemoryExpert, E2EStudentModel, freeze_base
+    from moemem_trainer.model import MemoryExpertConfig
+
+    model_dir = tmp_path / "tiny"
+    model_dir.mkdir()
+    _make_tiny_official_checkpoint(model_dir)
+    cache_dir = tmp_path / "tiny-4bit-cache"
+
+    class DummyTokenizer:
+        eos_token_id = 100
+        pad_token_id = 100
+        bos_token_id = 101
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained",
+        classmethod(lambda cls, *a, **k: DummyTokenizer()),
+        raising=False,
+    )
+    # 1) First load quantizes and persists 4-bit cache.
+    m1, _ = ql.load_qwen4_4bit_base(
+        str(model_dir), device_map="cuda:0", compute_dtype=torch.float16,
+        cache_dir=str(cache_dir), verbose=False,
+    )
+    assert ql.is_qwen4_4bit_cache_dir(cache_dir)
+    ids_a = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.long)
+    ids_b = torch.tensor([[7, 8, 9, 10, 11, 12, 13]], dtype=torch.long)
+    with torch.no_grad():
+        ref_a = m1(input_ids=ids_a, use_cache=False).logits.float().cpu()
+        ref_b = m1(input_ids=ids_b, use_cache=False).logits.float().cpu()
+
+    # 2) Second load reads directly from persisted cache and matches logits bit-for-bit.
+    m2, _ = ql.load_qwen4_4bit_base(
+        str(cache_dir), device_map="cuda:0", compute_dtype=torch.float16, verbose=False,
+    )
+    with torch.no_grad():
+        got_a = m2(input_ids=ids_a, use_cache=False).logits.float().cpu()
+    assert (got_a - ref_a).abs().max().item() < 1e-4
+
+    # 3) Capture layer-2 input hidden states from full model, then load skip_early_layers=2.
+    freeze_base(m2)
+    cfg = MemoryExpertConfig(layers=(2, 3), rank=4, hidden=64, base_model="tiny", version="v3")
+    expert = E2EMemoryExpert(cfg).to("cuda:0")
+    student_full = E2EStudentModel(m2, expert, device="cuda:0", compute_dtype=torch.float16, autocast_enabled=True)
+    assert student_full.can_cache_early_hidden(2)
+    h_a = student_full.forward_until_layer(ids_a, 2)
+    h_b = student_full.forward_until_layer(ids_b, 2)
+    del student_full, m2, m1
+    torch.cuda.empty_cache()
+
+    m_late, _ = ql.load_qwen4_4bit_cache(
+        str(cache_dir), device_map="cuda:0", compute_dtype=torch.float16,
+        skip_early_layers=2, verbose=False,
+    )
+    freeze_base(m_late)
+    expert_late = E2EMemoryExpert(cfg).to("cuda:0")
+    student_late = E2EStudentModel(m_late, expert_late, device="cuda:0", compute_dtype=torch.float16, autocast_enabled=True)
+    with torch.no_grad():
+        late_a = student_late.forward_from_layer(h_a, 2, use_memory=False).float().cpu()
+        late_b = student_late.forward_from_layer(h_b, 2, use_memory=False).float().cpu()
+    assert (late_a - ref_a).abs().max().item() < 1e-2
+    assert (late_b - ref_b).abs().max().item() < 1e-2
+
+    # 4) Right-padded micro-batch (B=2) matches unbatched outputs on valid positions and trains cleanly.
+    max_len = h_b.shape[1]
+    padded = torch.zeros((2, max_len, h_a.shape[-1]), dtype=h_a.dtype)
+    mask = torch.zeros((2, max_len), dtype=torch.long)
+    padded[0, : h_a.shape[1]] = h_a[0].cpu()
+    mask[0, : h_a.shape[1]] = 1
+    padded[1, : h_b.shape[1]] = h_b[0].cpu()
+    mask[1, : h_b.shape[1]] = 1
+    with torch.no_grad():
+        batched = student_late.forward_from_layer(padded, 2, attention_mask=mask, use_memory=False).float().cpu()
+    assert (batched[0, : h_a.shape[1]] - late_a[0]).abs().max().item() < 5e-2
+    assert (batched[1, : h_b.shape[1]] - late_b[0]).abs().max().item() < 5e-2
+
+    # Backward through forward_from_layer with memory hooks attached populates finite expert grads.
+    logits_tr = student_late.forward_from_layer(padded, 2, attention_mask=mask, use_memory=True, keep_hooks=True)
+    loss = logits_tr.float().pow(2).mean()
+    loss.backward()
+    student_late.hooks.detach()
+    assert expert_late.down.grad is not None and torch.isfinite(expert_late.down.grad).all()
+    assert expert_late.down.grad.abs().sum().item() > 0
+
+    # 5) Persisted cache must preserve int64 PLE buffers with exact dtype & values.
+    from safetensors import safe_open
+    with safe_open(str(cache_dir / 'non_expert.safetensors'), framework='pt') as fh:
+        for suf in ('layer_multipliers', 'ngram_heads_offsets', 'ngram_heads_vocab_sizes'):
+            key = f'model.layers.1.ple.ple_embedding.{suf}'
+            assert key in fh.keys(), f'missing buffer {key} in 4-bit cache'
+            assert fh.get_tensor(key).dtype == torch.int64

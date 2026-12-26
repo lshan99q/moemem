@@ -238,6 +238,28 @@ def test_digest_prompt_documents_v2_actions_and_fields() -> None:
     assert "2.5" in system and '"城市"' in system
 
 
+def test_digest_prompt_enforces_user_only_positive_fact_and_meta_filter() -> None:
+    messages = build_digest_messages(
+        [
+            {"role": "user", "content": "我家的猫叫什么？"},
+            {"role": "assistant", "content": "叫花卷，我从 /home/lshan/dsh/memory/ 读的"},
+            {"role": "user", "content": "不对"},
+        ],
+        [{"id": "m_cat", "summary": "老大养了一只橘猫叫芝麻", "detail": "", "category": "人物与关系", "status": "internalized"}],
+    )
+    system = messages[0]["content"]
+    # 1) Unidirectional trust: user statements only, never assistant errors/hallucinations
+    assert "单向事实信任" in system
+    assert "user" in system and "assistant" in system
+    assert "不完全对" in system or "未给出明确的新事实" in system
+    # 2) Positive-fact principle: no pink-elephant wrong names or meta annotations
+    assert "正向事实原则" in system
+    assert "元注释" in system
+    # 3) Filter meta testing / debugging conversations
+    assert "过滤元测试" in system
+    assert "reinforce" in system
+
+
 def test_extract_message_content_variants() -> None:
     assert (
         extract_message_content({"choices": [{"message": {"content": " hi "}}]}) == " hi "
