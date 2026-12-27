@@ -1151,6 +1151,28 @@ export class MoememRuntime {
 
   // ----------------------------------------- v4 bootstrap prior (v0 白模)
 
+  /** Normalise a layers spec (`"20-35"` or `"20,21,...,35"`) into canonical CSV. */
+  _normalizeLayersSpec(spec) {
+    const raw = String(spec ?? '').trim();
+    if (!raw) return '';
+    const nums = [];
+    for (const part of raw.split(',')) {
+      const token = part.trim();
+      if (!token) continue;
+      const m = token.match(/^(\d+)\s*-\s*(\d+)$/);
+      if (m) {
+        const lo = Number(m[1]);
+        const hi = Number(m[2]);
+        for (let i = lo; i <= hi; i += 1) nums.push(i);
+      } else if (/^\d+$/.test(token)) {
+        nums.push(Number(token));
+      } else {
+        return raw;
+      }
+    }
+    return [...new Set(nums)].sort((a, b) => a - b).join(',');
+  }
+
   /** Find a prebuilt memory_v0_bootstrap.safetensors whose layers/rank match config. */
   findMatchingBootstrapAsset(want = {}) {
     const stateDir = want.stateDir || this.config.stateDir;
@@ -1164,13 +1186,13 @@ export class MoememRuntime {
     if (this.config.repoDir) {
       candidates.push(path.join(expandHome(this.config.repoDir), 'gateway', 'assets', 'memory_v0_bootstrap.safetensors'));
     }
-    const wantLayers = String(want.layers || this.config.engine?.memoryLayers || '20-35').trim();
+    const wantLayers = this._normalizeLayersSpec(want.layers || this.config.engine?.memoryLayers || '20-35');
     const wantRank = String(want.rank ?? this.config.engine?.memoryRank ?? 64);
     for (const candidate of candidates) {
       if (!candidate || !fs.existsSync(candidate)) continue;
       try {
         const parsed = parseSafetensors(fs.readFileSync(candidate), { requireMoemem: true });
-        const layers = String(parsed.metadata?.layers ?? '').trim();
+        const layers = this._normalizeLayersSpec(parsed.metadata?.layers ?? '');
         const rank = String(parsed.metadata?.rank ?? '').trim();
         if (layers === wantLayers && rank === wantRank) {
           return { path: candidate, bytes: parsed.bytes, metadata: parsed.metadata, matchesConfig: true };
