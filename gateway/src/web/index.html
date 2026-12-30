@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -9,7 +9,11 @@
     (function () {
       try {
         var t = localStorage.getItem('moemem.theme');
-        if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+        if (t === 'light' || t === 'dark') {
+          document.documentElement.setAttribute('data-theme', t);
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        }
       } catch (e) {}
     })();
   </script>
@@ -18,8 +22,7 @@
   <div id="app">
     <div class="mm-loading-screen">
       <svg class="mm-ring" viewBox="0 0 66 66" aria-hidden="true">
-        <circle class="path" stroke="url(#mm-g)" r="20" cy="33" cx="33" stroke-width="2" fill="transparent"></circle>
-        <linearGradient id="mm-g"><stop stop-color="#f2a93b" offset="0%"></stop><stop stop-opacity="0" stop-color="#f2a93b" offset="100%"></stop></linearGradient>
+        <circle class="path" stroke="var(--primary, #0b57d0)" r="22" cy="33" cx="33" stroke-width="3.5" fill="transparent"></circle>
       </svg>
       <div class="mm-loading-text">正在连接 MoEMem 网关…</div>
     </div>
